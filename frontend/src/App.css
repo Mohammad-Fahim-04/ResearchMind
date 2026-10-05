@@ -1306,3 +1306,456 @@ footer span:first-child {
         margin-bottom: 2px;
     }
 }
+
+
+/* ==========================================================
+   ResearchMind — smooth animation layer
+   Isko apni main CSS file ke ekdum END me paste karo
+   (ya alag file bana ke import karo). Existing code touch nahi hota.
+   ========================================================== */
+
+:root {
+    --ease-out: cubic-bezier(.22, 1, .36, 1);      /* smooth deceleration */
+    --ease-inout: cubic-bezier(.65, 0, .35, 1);
+    --dur-fast: .22s;
+    --dur-base: .5s;
+    --dur-slow: .9s;
+}
+
+/* ---------- 1. Page-load sequence (hero) ---------- */
+
+@keyframes rise {
+    from { opacity: 0; transform: translateY(22px); filter: blur(6px); }
+    to   { opacity: 1; transform: none;             filter: blur(0); }
+}
+
+@keyframes fade-in {
+    from { opacity: 0; }
+    to   { opacity: 1; }
+}
+
+@keyframes drop-in {
+    from { opacity: 0; transform: translateY(-100%); }
+    to   { opacity: 1; transform: none; }
+}
+
+@keyframes visual-in {
+    from { opacity: 0; transform: scale(1.07); }
+    to   { opacity: 1; transform: scale(1); }
+}
+
+.topbar {
+    animation: drop-in .8s var(--ease-out) both;
+}
+
+.hero-copy > * {
+    animation: rise var(--dur-slow) var(--ease-out) both;
+}
+.hero-copy > :nth-child(1) { animation-delay: .15s; }
+.hero-copy > :nth-child(2) { animation-delay: .28s; }
+.hero-copy > :nth-child(3) { animation-delay: .42s; }
+.hero-copy > :nth-child(4) { animation-delay: .56s; }
+
+.hero-visual {
+    animation: fade-in 1.4s var(--ease-out) .2s both;
+}
+.hero-visual img {
+    animation: visual-in 2.2s var(--ease-out) .2s both;
+}
+
+/* meta line draw */
+.meta-line {
+    transform-origin: left;
+    animation: draw-x 1s var(--ease-out) .9s both;
+}
+@keyframes draw-x {
+    from { transform: scaleX(0); }
+    to   { transform: scaleX(1); }
+}
+
+/* live status dot breathing */
+.eyebrow-dot {
+    animation: breathe 2.4s ease-in-out infinite;
+}
+@keyframes breathe {
+    0%, 100% { opacity: 1;   box-shadow: 0 0 10px #7cce84; }
+    50%      { opacity: .5;  box-shadow: 0 0 3px  #7cce84; }
+}
+
+/* ---------- 2. Scroll progress bar (topbar ke neeche) ---------- */
+
+.topbar::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    bottom: -1px;
+    height: 2px;
+    width: 100%;
+    background: linear-gradient(90deg, var(--orange), #ffb48c);
+    transform: scaleX(0);
+    transform-origin: left;
+    pointer-events: none;
+}
+
+@supports (animation-timeline: scroll()) {
+    .topbar::after {
+        animation: draw-x linear both;
+        animation-timeline: scroll(root block);
+    }
+}
+
+/* ---------- 3. Scroll reveal (pure CSS, JS ki zaroorat nahi) ---------- */
+
+@supports (animation-timeline: view()) {
+    .section-heading,
+    .comparison-card,
+    .research-chat,
+    .input-section .research-form {
+        animation: rise linear both;
+        animation-timeline: view();
+        animation-range: entry 0% entry 45%;
+    }
+
+    .step-card {
+        animation: rise linear both;
+        animation-timeline: view();
+        animation-range: entry 0% entry 55%;
+    }
+    .step-card:nth-child(2) { animation-range: entry 6% entry 61%; }
+    .step-card:nth-child(3) { animation-range: entry 12% entry 67%; }
+    .step-card:nth-child(4) { animation-range: entry 18% entry 73%; }
+}
+
+/* ---------- 4. Nav ---------- */
+
+.nav-links a {
+    position: relative;
+    padding-block: 6px;
+}
+.nav-links a::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 1px;
+    background: var(--orange);
+    transform: scaleX(0);
+    transform-origin: right;
+    transition: transform var(--dur-base) var(--ease-out);
+}
+.nav-links a:hover::after,
+.nav-links a:focus-visible::after {
+    transform: scaleX(1);
+    transform-origin: left;
+}
+
+.brand-mark span {
+    transition: transform .7s var(--ease-out), background .3s, color .3s;
+}
+.brand-mark:hover span {
+    transform: rotate(180deg);
+    background: var(--orange);
+    color: #160d08;
+}
+
+/* ---------- 5. Buttons, inputs, chips ---------- */
+
+.run-button,
+.download-button,
+.chat-send,
+.compare-button {
+    position: relative;
+    overflow: hidden;
+    transition: transform var(--dur-fast) var(--ease-out),
+                background var(--dur-fast),
+                box-shadow var(--dur-base) var(--ease-out);
+}
+
+/* soft light sweep on hover */
+.run-button::before,
+.download-button::before,
+.chat-send::before,
+.compare-button::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(110deg, transparent 30%, rgba(255, 255, 255, .35) 50%, transparent 70%);
+    transform: translateX(-120%);
+    transition: transform .8s var(--ease-out);
+    pointer-events: none;
+}
+.run-button:not(:disabled):hover::before,
+.download-button:hover::before,
+.chat-send:not(:disabled):hover::before,
+.compare-button:not(:disabled):hover::before {
+    transform: translateX(120%);
+}
+
+.run-button:not(:disabled):hover,
+.chat-send:not(:disabled):hover,
+.compare-button:not(:disabled):hover {
+    transform: translateY(-2px);
+    box-shadow: 0 8px 24px -8px rgba(255, 120, 56, .55);
+}
+
+.run-button:not(:disabled):active,
+.download-button:active,
+.chat-send:not(:disabled):active,
+.compare-button:not(:disabled):active {
+    transform: translateY(0) scale(.97);
+    box-shadow: none;
+}
+
+.run-button span {
+    display: inline-block;
+    transition: transform var(--dur-base) var(--ease-out);
+}
+.run-button:not(:disabled):hover span {
+    transform: translateX(4px);
+}
+
+.button:focus-visible,
+.run-button:focus-visible,
+.download-button:focus-visible,
+.chat-send:focus-visible,
+.compare-button:focus-visible,
+.examples button:focus-visible {
+    outline: 2px solid var(--orange);
+    outline-offset: 3px;
+}
+
+.input-row input,
+.chat-form input,
+.comparison-controls select {
+    transition: border-color var(--dur-base) var(--ease-out),
+                box-shadow var(--dur-base) var(--ease-out),
+                background var(--dur-base);
+}
+.input-row input:focus,
+.chat-form input:focus {
+    background: #1a1915;
+}
+
+.examples button {
+    transition: border-color var(--dur-fast), color var(--dur-fast),
+                transform var(--dur-fast) var(--ease-out),
+                background var(--dur-fast);
+}
+.examples button:hover {
+    transform: translateY(-2px);
+    background: rgba(255, 120, 56, .08);
+}
+.examples button:active {
+    transform: scale(.96);
+}
+
+/* ---------- 6. Pipeline: step states ---------- */
+
+.step-card {
+    overflow: hidden;
+    transition: border-color .5s var(--ease-out),
+                background .5s var(--ease-out),
+                box-shadow .5s var(--ease-out),
+                transform .5s var(--ease-out);
+}
+.step-card:hover {
+    transform: translateY(-3px);
+}
+
+/* running: scanning light bar upar se */
+.step-card.running::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 0;
+    height: 2px;
+    width: 40%;
+    background: linear-gradient(90deg, transparent, var(--orange), transparent);
+    animation: scan 1.6s var(--ease-inout) infinite;
+}
+@keyframes scan {
+    from { transform: translateX(-100%); }
+    to   { transform: translateX(260%); }
+}
+
+.step-icon {
+    transition: color .4s, border-color .4s, background .4s, transform .5s var(--ease-out);
+}
+.step-card.done .step-icon {
+    animation: pop .6s var(--ease-out);
+    background: rgba(132, 201, 139, .08);
+}
+@keyframes pop {
+    0%   { transform: scale(.6); }
+    60%  { transform: scale(1.12); }
+    100% { transform: scale(1); }
+}
+
+.step-card.error {
+    animation: shake .45s var(--ease-out);
+}
+@keyframes shake {
+    20%, 60% { transform: translateX(-4px); }
+    40%, 80% { transform: translateX(4px); }
+}
+
+.step-status {
+    transition: color .4s;
+}
+
+/* ---------- 7. Results (React me mount hote hi animate hoga) ---------- */
+
+.result-panel,
+.report-card,
+.feedback-card,
+.error-message,
+.comparison-error {
+    animation: rise .8s var(--ease-out) both;
+}
+.result-stack > .result-panel:nth-child(2) { animation-delay: .08s; }
+.result-stack > .result-panel:nth-child(3) { animation-delay: .16s; }
+.result-stack > .result-panel:nth-child(4) { animation-delay: .24s; }
+
+.result-panel {
+    transition: border-color .3s, background .3s;
+}
+.result-panel:hover,
+.result-panel[open] {
+    border-color: #3d3a34;
+}
+
+.summary-hint i {
+    display: inline-block;
+    transition: transform .45s var(--ease-out);
+}
+.result-panel[open] .summary-hint i {
+    transform: rotate(45deg);   /* "+" → "×" */
+}
+
+/* details ka content smoothly khulta hai */
+.result-panel[open] .panel-content {
+    animation: panel-open .5s var(--ease-out);
+}
+@keyframes panel-open {
+    from { opacity: 0; transform: translateY(-8px); }
+    to   { opacity: 1; transform: none; }
+}
+
+/* sources ek-ek karke aate hain */
+.source-list article {
+    animation: rise .7s var(--ease-out) both;
+    transition: border-color .3s, transform .3s var(--ease-out);
+}
+.source-list article:nth-child(1) { animation-delay: .05s; }
+.source-list article:nth-child(2) { animation-delay: .12s; }
+.source-list article:nth-child(3) { animation-delay: .19s; }
+.source-list article:nth-child(4) { animation-delay: .26s; }
+.source-list article:nth-child(5) { animation-delay: .33s; }
+.source-list article:hover {
+    border-color: var(--orange);
+    transform: translateX(4px);
+}
+
+/* report markdown links */
+.markdown-content a,
+.source-list a,
+.chat-sources a {
+    text-decoration-color: transparent;
+    transition: text-decoration-color .3s, color .3s;
+}
+.markdown-content a:hover,
+.source-list a:hover,
+.chat-sources a:hover {
+    text-decoration-color: currentColor;
+    color: #ff9565;
+}
+
+/* ---------- 8. Chat ---------- */
+
+.chat-message {
+    animation: msg-in .5s var(--ease-out) both;
+}
+.chat-message.user {
+    animation-name: msg-in-right;
+}
+@keyframes msg-in {
+    from { opacity: 0; transform: translateY(12px) scale(.98); transform-origin: left bottom; }
+    to   { opacity: 1; transform: none; }
+}
+@keyframes msg-in-right {
+    from { opacity: 0; transform: translateY(12px) scale(.98); transform-origin: right bottom; }
+    to   { opacity: 1; transform: none; }
+}
+
+.chat-messages {
+    scroll-behavior: smooth;
+}
+
+/* "thinking" shimmer */
+.chat-loading {
+    background: linear-gradient(90deg, #8d8980 30%, #f3f0e9 50%, #8d8980 70%);
+    background-size: 200% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    animation: shimmer 1.8s linear infinite;
+}
+@keyframes shimmer {
+    from { background-position: 200% 0; }
+    to   { background-position: -200% 0; }
+}
+
+.chat-empty {
+    animation: fade-in 1s var(--ease-out) both;
+}
+
+/* ---------- 9. Comparison ---------- */
+
+.comparison-result {
+    animation: rise .8s var(--ease-out) both;
+    transition: border-color .3s, transform .4s var(--ease-out);
+}
+.comparison-result:nth-child(2) { animation-delay: .12s; }
+.comparison-result:hover {
+    border-color: #3d3a34;
+    transform: translateY(-3px);
+}
+
+.score {
+    animation: pop .7s var(--ease-out) .3s both;
+}
+
+.comparison-status {
+    animation: fade-in .4s ease both;
+}
+
+/* feedback columns stagger */
+.feedback-section {
+    animation: rise .8s var(--ease-out) both;
+}
+.feedback-section:nth-child(2) { animation-delay: .12s; }
+.feedback-section:nth-child(3) { animation-delay: .24s; }
+
+/* ---------- 10. Disabled-state & loading polish ---------- */
+
+.run-button:disabled,
+.chat-send:disabled,
+.compare-button:disabled {
+    transition: background .3s, color .3s;
+}
+
+/* ---------- 11. Accessibility: motion off for sensitive users ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+        animation-duration: .01ms !important;
+        animation-iteration-count: 1 !important;
+        animation-delay: 0s !important;
+        animation-timeline: auto !important;
+        transition-duration: .01ms !important;
+        scroll-behavior: auto !important;
+    }
+}

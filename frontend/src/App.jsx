@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 
 import Hero from './components/Hero'
 import ResearchInput from './components/ResearchInput'
@@ -20,29 +20,6 @@ export default function App() {
     const [results, setResults] = useState(null)
     const [error, setError] = useState('')
 
-    useEffect(() => {
-        try {
-            const saved = JSON.parse(
-                localStorage.getItem('researchMindResult') || 'null'
-            )
-
-            if (saved?.results) {
-                setTopic(saved.topic || '')
-                setResults(saved.results)
-                setStatuses(
-                    saved.statuses || {
-                        search: 'DONE',
-                        reader: 'DONE',
-                        writer: 'DONE',
-                        critic: 'DONE'
-                    }
-                )
-            }
-        } catch {
-            localStorage.removeItem('researchMindResult')
-        }
-    }, [])
-
     async function handleRun() {
         if (!topic.trim() || isRunning) return
 
@@ -56,8 +33,6 @@ export default function App() {
             writer: 'WAITING',
             critic: 'WAITING'
         })
-
-        localStorage.removeItem('researchMindResult')
 
         try {
             const data = await runResearch(topic.trim())
@@ -73,14 +48,6 @@ export default function App() {
                 }
             )
 
-            localStorage.setItem(
-                'researchMindResult',
-                JSON.stringify({
-                    topic: topic.trim(),
-                    results: data,
-                    statuses: data.statuses
-                })
-            )
         } catch (requestError) {
             setError(
                 `Research pipeline failed. ${requestError.message || 'Please try again.'

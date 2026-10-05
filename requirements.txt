@@ -17,7 +17,6 @@ cycler==0.12.1
 debugpy==1.8.21
 distro==1.9.0
 executing==2.2.1
-fastapi==0.116.1
 filelock==4.0.1
 fonttools==4.63.0
 frozenlist==1.8.0
@@ -102,7 +101,6 @@ typing-inspection==0.4.4
 typing_extensions==4.16.0
 tzdata==2026.3
 urllib3==2.8.0
-uvicorn==0.35.0
 uuid_utils==0.17.1
 wcwidth==0.8.2
 websockets==16.1.1
