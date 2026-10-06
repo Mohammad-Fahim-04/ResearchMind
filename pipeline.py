@@ -1,7 +1,13 @@
 import json
 import sys
 
-from agents import build_reader_agent, build_search_agent, writer_chain, critic_chain
+from agents import (
+    build_reader_agent,
+    build_search_agent,
+    writer_chain,
+    critic_chain,
+    revision_chain,
+)
 from utils.chunker import chunk_text
 from utils.embeddings import create_embeddings
 from utils.vector_store import store_embeddings
@@ -58,11 +64,34 @@ def _append_verified_sources(report, sources):
     for index, source in enumerate(sources, start=1):
         title = source["title"].replace("[", "\\[").replace("]", "\\]")
         url = source["url"]
-        source_lines.append(f"{index}. {title} — [{url}]({url})")
+        source_lines.append(f"{index}. [{title}]({url})")
     source_section = "\n".join(source_lines)
     if "## Sources" in report:
         report = report.split("## Sources", 1)[0].rstrip()
     return f"{report}\n\n{source_section}"
+
+
+def _response_text(response):
+    content = getattr(response, "content", response)
+
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        text_parts = [
+            part.get("text") if isinstance(part, dict) else getattr(part, "text", None)
+            for part in content
+        ]
+        text = "".join(part for part in text_parts if isinstance(part, str))
+    else:
+        raise TypeError(
+            f"Expected a text response or message with text content, got {type(content).__name__}."
+        )
+
+    text = text.strip()
+    if not text:
+        raise ValueError("The language model returned an empty text response.")
+    return text
+
 
 def run_research_pipeline(topic: str, research_id: str | None = None) -> dict:
 
@@ -103,12 +132,11 @@ def run_research_pipeline(topic: str, research_id: str | None = None) -> dict:
 
     _log_status("step 3 - writer is drafting the report")
 
-    state["report"] = writer_chain.invoke({
+    draft_report = _response_text(writer_chain.invoke({
         "topic" : topic,
         "research" : json.dumps(state["search_results"], indent=2),
         "scraped_content": state["scraped_content"],
-    })
-    state["report"] = _append_verified_sources(state["report"], state["search_results"])
+    }))
     state["statuses"]["writer"] = "DONE"
     state["statuses"]["critic"] = "RUNNING"
 
@@ -118,12 +146,32 @@ def run_research_pipeline(topic: str, research_id: str | None = None) -> dict:
 
     _log_status("step 4 - critic is reviewing the report")
 
-    state["feedback"] = critic_chain.invoke({
-        "report":state['report']
-    })
+    state["feedback"] = _response_text(critic_chain.invoke({
+        "topic": topic,
+        "research": json.dumps(state["search_results"], indent=2),
+        "scraped_content": state["scraped_content"],
+        "report": draft_report,
+    }))
     state["statuses"]["critic"] = "DONE"
 
     _log_status("step 4 complete - critic feedback received")
+
+    state["statuses"]["writer"] = "RUNNING"
+    _log_status("step 5 - writer is revising the report")
+
+    revised_report = _response_text(revision_chain.invoke({
+        "topic": topic,
+        "research": json.dumps(state["search_results"], indent=2),
+        "scraped_content": state["scraped_content"],
+        "report": draft_report,
+        "feedback": state["feedback"],
+    }))
+    state["report"] = _append_verified_sources(
+        revised_report, state["search_results"]
+    )
+    state["statuses"]["writer"] = "DONE"
+
+    _log_status("step 5 complete - final report revised")
     state["chunks"] = chunk_text(state["report"])
     _log_status(f"DIAGNOSTIC chunks length: {len(state['chunks'])}")
     embeddings = create_embeddings(state["chunks"])

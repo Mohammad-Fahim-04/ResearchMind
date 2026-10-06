@@ -72,26 +72,79 @@ writer_chain = writer_prompt | llm | StrOutputParser()
 #critic_chain 
 
 critic_prompt = ChatPromptTemplate.from_messages([
-     ("system", "You are a sharp and constructive research critic. Be honest and specific."),
-    ("human", """Review the research report below and evaluate it strictly.
+    ("system", """You are a rigorous research critic. Evaluate the draft only against the
+topic and research material supplied below. Do not introduce outside facts or sources.
+Be specific, evidence-based, and constructive. Distinguish unsupported claims from claims
+that are supported by the material."""),
+    ("human", """Review the draft report using the topic, original search results, and scraped
+content below. Check factual consistency, unsupported claims, missing important information,
+clarity and structure, source usage, and possible hallucinations.
+
+Topic:
+{topic}
+
+Original Tavily Search Results (JSON):
+{research}
+
+Scraped Content:
+{scraped_content}
 
 Report:
 {report}
 
-Respond in this exact format:
+Return useful, concise feedback in this exact structure:
 
 Score: X/10
 
-Strengths:
-- ...
-- ...
-
-Areas to Improve:
-- ...
+Factual Consistency:
 - ...
 
-One line verdict:
-..."""),
+Unsupported Claims or Hallucinations:
+- ...
+
+Missing Important Information:
+- ...
+
+Clarity and Structure:
+- ...
+
+Source Usage:
+- ...
+
+Prioritized Revision Instructions:
+- ...
+"""),
 ])
 
 critic_chain = critic_prompt | llm | StrOutputParser()
+
+revision_prompt = ChatPromptTemplate.from_messages([
+    ("system", """You are a careful research-report editor. Revise the draft using only the
+topic and research material provided. Treat the critic feedback as editorial guidance, not as
+evidence: never add a fact unless it is supported by the supplied search results or scraped
+content. Remove or qualify unsupported claims, address supported omissions, improve clarity
+and structure, and preserve accurate details. Do not invent facts, statistics, citations,
+source names, or URLs. Return only the complete revised report as clean Markdown. Do not include
+critic feedback, editing notes, internal instructions, or a Sources section; verified sources
+will be appended separately."""),
+    ("human", """Revise the draft research report.
+
+Topic:
+{topic}
+
+Original Tavily Search Results (JSON):
+{research}
+
+Scraped Content:
+{scraped_content}
+
+Draft Report:
+{report}
+
+Critic Feedback:
+{feedback}
+
+Return the complete final report in Markdown, based only on the supplied research material."""),
+])
+
+revision_chain = revision_prompt | llm | StrOutputParser()

@@ -635,10 +635,36 @@ h2 em {
 
 .markdown-content {
     max-width: 780px;
+    min-width: 0;
     margin-top: 30px;
     color: #b5b1a8;
     font-size: 14px;
     line-height: 1.8;
+    overflow-wrap: anywhere;
+}
+
+.markdown-content pre {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+}
+
+.markdown-content table {
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+}
+
+.markdown-content th,
+.markdown-content td {
+    border: 1px solid var(--line);
+    padding: 8px 10px;
+    text-align: left;
+}
+
+.markdown-content hr {
+    border: 0;
+    border-top: 1px solid var(--line);
 }
 
 .markdown-content h1,
