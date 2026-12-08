@@ -20,11 +20,15 @@ from agents import (
 )
 from utils.chunker import chunk_text
 from utils.embeddings import create_embeddings
+from utils.report_context import compact_report
 from utils.vector_store import close_client, store_embeddings
 
 _REVISION_FEEDBACK_MAX_CHARS = 2400
 _REVISION_SCRAPED_EVIDENCE_MAX_CHARS = 1800
 _REVISION_SEARCH_SNIPPET_MAX_CHARS = 240
+_CRITIC_REPORT_MAX_CHARS = 8000
+_CRITIC_SEARCH_RESULT_LIMIT = 5
+_CRITIC_SEARCH_SNIPPET_MAX_CHARS = 220
 
 
 def _log_status(message):
@@ -245,6 +249,40 @@ def _build_final_revision_input(topic, search_results, scraped_content, report, 
     }
 
 
+def _build_critic_input(topic, search_results, scraped_content, report):
+    compact_search_results = []
+    for source in search_results[:_CRITIC_SEARCH_RESULT_LIMIT]:
+        content = str(source.get("content", ""))
+        ranked_excerpts = _rank_relevant_sentences(topic, "", content)
+        excerpts = [
+            _truncate_context_text(sentence, _CRITIC_SEARCH_SNIPPET_MAX_CHARS)
+            for _, _, sentence in ranked_excerpts[:2]
+        ]
+        if not excerpts and content:
+            excerpts.append(
+                _truncate_context_text(content, _CRITIC_SEARCH_SNIPPET_MAX_CHARS)
+            )
+        compact_search_results.append({
+            "title": _truncate_context_text(source.get("title", "Untitled source"), 160),
+            "url": source.get("url", ""),
+            "excerpts": excerpts,
+        })
+
+    scraped_evidence = _relevant_scraped_evidence(topic, "", scraped_content)
+    if not scraped_evidence:
+        scraped_evidence = _truncate_context_text(
+            scraped_content,
+            _REVISION_SCRAPED_EVIDENCE_MAX_CHARS,
+        )
+
+    return {
+        "topic": topic,
+        "research": json.dumps(compact_search_results, ensure_ascii=False),
+        "scraped_content": scraped_evidence,
+        "report": compact_report(report, max_chars=_CRITIC_REPORT_MAX_CHARS),
+    }
+
+
 def _run_research_pipeline(topic: str, research_id: str | None = None) -> dict:
 
     state = {"topic": topic, "statuses": {"search": "RUNNING"}}
@@ -298,12 +336,15 @@ def _run_research_pipeline(topic: str, research_id: str | None = None) -> dict:
 
     _log_status("step 4 - critic is reviewing the report")
 
-    state["feedback"] = _response_text(critic_chain.invoke({
-        "topic": topic,
-        "research": json.dumps(state["search_results"], indent=2),
-        "scraped_content": state["scraped_content"],
-        "report": draft_report,
-    }, config=provider_logging_config("critic_agent")))
+    state["feedback"] = _response_text(critic_chain.invoke(
+        _build_critic_input(
+            topic,
+            state["search_results"],
+            state["scraped_content"],
+            draft_report,
+        ),
+        config=provider_logging_config("critic_agent"),
+    ))
     state["statuses"]["critic"] = "DONE"
 
     _log_status("step 4 complete - critic feedback received")

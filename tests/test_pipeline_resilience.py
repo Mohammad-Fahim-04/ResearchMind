@@ -19,7 +19,7 @@ import pipeline
 from utils.report_context import compact_comparison_reports, compact_report
 from utils.comparison_llm import invoke_comparison_llm
 from utils.comparison_runtime import configure_utf8_streams
-from pipeline import _extract_search_results
+from pipeline import _build_critic_input, _extract_search_results
 
 mock_retriever = types.ModuleType("utils.retriever")
 
@@ -198,7 +198,7 @@ class PipelineResilienceTests(unittest.TestCase):
             self.assertIs(agents.build_reader_agent(), agents._chat_model)
 
         self.assertIs(agents.writer_chain.steps[1], agents.llm)
-        self.assertIs(agents.critic_chain.steps[1], agents.llm)
+        self.assertIs(agents.critic_chain.steps[1], agents.critic_llm)
         self.assertIs(agents.revision_chain.steps[1], agents.llm)
 
     def test_llm_runnable_forwards_provider_logging_config(self):
@@ -306,6 +306,171 @@ class PipelineResilienceTests(unittest.TestCase):
         self.assertLessEqual(len(compacted), 1500)
         self.assertIn(finding, compacted)
         self.assertNotIn("Source appendix", compacted)
+
+    def test_critic_input_is_compact_and_preserves_report_findings(self):
+        key_finding = (
+            "The coastal barrier reduced modeled flood exposure by 31 percent."
+        )
+        report = (
+            "# Coastal Adaptation\n## Executive Summary\n"
+            "The report evaluates a coastal flood barrier.\n"
+            "## Key Findings\n"
+            f"{key_finding}\n"
+            "## Risks / Challenges\nMaintenance costs remain uncertain.\n"
+            "## Conclusion\nThe evidence supports phased construction.\n"
+            "## Sources\n"
+            + "Repeated source appendix content. " * 500
+        )
+        scraped_content = (
+            "Generic background about infrastructure. " * 500
+            + "Coastal adaptation evidence reports a 31 percent reduction in flood exposure."
+        )
+        search_results = [{
+            "title": "Coastal barrier study",
+            "url": "https://example.com/coastal-study",
+            "content": (
+                "General study background. " * 100
+                + "Coastal adaptation reduced modeled flood exposure by 31 percent."
+            ),
+        }]
+
+        critic_input = _build_critic_input(
+            "coastal adaptation",
+            search_results,
+            scraped_content,
+            report,
+        )
+
+        self.assertLessEqual(len(critic_input["report"]), pipeline._CRITIC_REPORT_MAX_CHARS)
+        self.assertIn(key_finding, critic_input["report"])
+        self.assertIn("Coastal barrier study", critic_input["research"])
+        self.assertIn("https://example.com/coastal-study", critic_input["research"])
+        self.assertIn("31 percent", critic_input["scraped_content"])
+        self.assertLess(len(critic_input["scraped_content"]), len(scraped_content))
+        self.assertNotIn("Repeated source appendix content", critic_input["report"])
+
+    def test_critic_retries_groq_429_using_suggested_wait_and_succeeds(self):
+        mistral_invocations = []
+        retry_error = RuntimeError(
+            "Rate limit exceeded. Please try again in 9.6s."
+        )
+        retry_error.status_code = 429
+        retry_error.response = types.SimpleNamespace(headers={})
+
+        class SequencedGroqChatModel(MockGroqChatModel):
+            outcomes: Any = None
+            call_kwargs: Any = None
+
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                _ = (messages, stop, run_manager)
+                self.call_kwargs.append(kwargs)
+                outcome = self.outcomes.pop(0)
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return ChatResult(
+                    generations=[
+                        ChatGeneration(message=AIMessage(content=outcome))
+                    ]
+                )
+
+        groq = SequencedGroqChatModel(
+            outcomes=[retry_error, "Critic feedback complete."],
+            call_kwargs=[],
+        )
+        mistral = MockMistralChatModel(
+            status_code=402,
+            error_message="billing unavailable",
+            invocation_log=mistral_invocations,
+        )
+        groq_module = types.ModuleType("langchain_groq")
+        groq_module.ChatGroq = lambda **_: groq
+        with patch.dict(
+            os.environ,
+            {"MISTRAL_API_KEY": "mock-mistral", "GROQ_API_KEY": "mock-groq"},
+        ), patch.object(
+            agents, "ChatMistralAI", return_value=mistral
+        ), patch.dict(
+            sys.modules, {"langchain_groq": groq_module}
+        ), patch("agents.time.sleep") as sleep:
+            configured_model = agents._create_chat_model()
+            with patch.object(agents, "_chat_model", configured_model):
+                feedback = agents.critic_chain.invoke(
+                    {
+                        "topic": "coastal adaptation",
+                        "research": "A verified coastal barrier study.",
+                        "scraped_content": "Flood exposure declined by 31 percent.",
+                        "report": "# Findings\nFlood exposure declined by 31 percent.",
+                    },
+                    config=agents.provider_logging_config("critic_agent"),
+                )
+
+        self.assertEqual(feedback, "Critic feedback complete.")
+        self.assertEqual(mistral_invocations, [0])
+        self.assertEqual(len(groq.call_kwargs), 2)
+        self.assertTrue(
+            all(
+                kwargs.get("max_tokens") == agents.MAX_CRITIC_OUTPUT_TOKENS
+                for kwargs in groq.call_kwargs
+            )
+        )
+        sleep.assert_called_once_with(9.6)
+
+    def test_critic_groq_429_retries_are_bounded(self):
+        mistral_invocations = []
+        failures = []
+        for _ in range(agents.MAX_CRITIC_GROQ_RETRIES + 1):
+            error = RuntimeError("HTTP 429 rate limited")
+            error.status_code = 429
+            error.response = types.SimpleNamespace(
+                headers={"Retry-After": "3"},
+            )
+            failures.append(error)
+
+        class AlwaysLimitedGroqChatModel(MockGroqChatModel):
+            remaining_errors: Any = None
+            call_count: int = 0
+
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                _ = (messages, stop, run_manager, kwargs)
+                self.call_count += 1
+                raise self.remaining_errors.pop(0)
+
+        groq = AlwaysLimitedGroqChatModel(remaining_errors=failures)
+        mistral = MockMistralChatModel(
+            status_code=402,
+            error_message="billing unavailable",
+            invocation_log=mistral_invocations,
+        )
+        groq_module = types.ModuleType("langchain_groq")
+        groq_module.ChatGroq = lambda **_: groq
+        with patch.dict(
+            os.environ,
+            {"MISTRAL_API_KEY": "mock-mistral", "GROQ_API_KEY": "mock-groq"},
+        ), patch.object(
+            agents, "ChatMistralAI", return_value=mistral
+        ), patch.dict(
+            sys.modules, {"langchain_groq": groq_module}
+        ), patch("agents.time.sleep") as sleep:
+            configured_model = agents._create_chat_model()
+            with patch.object(agents, "_chat_model", configured_model):
+                with self.assertRaises(RuntimeError) as raised:
+                    agents.critic_chain.invoke(
+                        {
+                            "topic": "coastal adaptation",
+                            "research": "A verified coastal barrier study.",
+                            "scraped_content": "Flood exposure declined by 31 percent.",
+                            "report": "# Findings\nFlood exposure declined by 31 percent.",
+                        },
+                        config=agents.provider_logging_config("critic_agent"),
+                    )
+
+        self.assertEqual(raised.exception.status_code, 429)
+        self.assertEqual(groq.call_count, agents.MAX_CRITIC_GROQ_RETRIES + 1)
+        self.assertEqual(mistral_invocations, [0])
+        self.assertEqual(
+            sleep.call_args_list,
+            [call(3.0)] * agents.MAX_CRITIC_GROQ_RETRIES,
+        )
 
     def test_comparison_context_caps_both_reports_and_keeps_findings_and_conclusions(self):
         research = {

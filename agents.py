@@ -1,6 +1,9 @@
 import os
 import logging
 import re
+import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 from langchain.agents import create_agent
 from langchain_core.callbacks import BaseCallbackHandler
@@ -16,6 +19,9 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 GROQ_MODEL_ID = "openai/gpt-oss-120b"
+MAX_CRITIC_OUTPUT_TOKENS = 600
+MAX_CRITIC_GROQ_RETRIES = 2
+MAX_CRITIC_RETRY_WAIT_SECONDS = 60
 
 
 class LLMConfigurationError(RuntimeError):
@@ -53,6 +59,129 @@ def _http_status_code(error):
             if isinstance(nested, BaseException):
                 pending.append(nested)
     return None
+
+
+def _retry_after_seconds(error):
+    for candidate in (getattr(error, "response", None), error):
+        headers = getattr(candidate, "headers", None)
+        if not headers:
+            continue
+        value = headers.get("Retry-After")
+        if value is None:
+            value = next(
+                (
+                    header_value
+                    for header, header_value in headers.items()
+                    if str(header).lower() == "retry-after"
+                ),
+                None,
+            )
+        if value is None:
+            continue
+        try:
+            return max(float(value), 0)
+        except (TypeError, ValueError):
+            try:
+                retry_time = parsedate_to_datetime(str(value))
+                if retry_time.tzinfo is None:
+                    retry_time = retry_time.replace(tzinfo=timezone.utc)
+                return max(
+                    (retry_time - datetime.now(timezone.utc)).total_seconds(),
+                    0,
+                )
+            except (TypeError, ValueError, OverflowError):
+                logger.warning("Groq Critic returned an invalid Retry-After header.")
+
+    message = " ".join(
+        str(value)
+        for value in (getattr(error, "body", None), error)
+        if value is not None
+    )
+    match = re.search(
+        r"(?:retry|try again)\s+(?:after|in)\s+"
+        r"(\d+(?:\.\d+)?)\s*(?:s|sec(?:ond)?s?)\b",
+        message,
+        re.IGNORECASE,
+    )
+    return float(match.group(1)) if match else None
+
+
+def _is_groq_model(model):
+    identity = f"{type(model).__module__}.{type(model).__name__}".lower()
+    return "groq" in identity
+
+
+def _groq_model_with_critic_retries(model, groq_errors):
+    def invoke(value, config=None, **kwargs):
+        for attempt in range(MAX_CRITIC_GROQ_RETRIES + 1):
+            try:
+                return model.invoke(value, config=config, **kwargs)
+            except Exception as error:
+                groq_errors.append(error)
+                if (
+                    _http_status_code(error) != 429
+                    or attempt >= MAX_CRITIC_GROQ_RETRIES
+                ):
+                    raise
+
+                delay = _retry_after_seconds(error)
+                if delay is not None and delay > MAX_CRITIC_RETRY_WAIT_SECONDS:
+                    logger.warning(
+                        "Groq Critic Retry-After exceeds the bounded wait; "
+                        "returning the HTTP 429 error without an early retry."
+                    )
+                    raise
+                if delay is None:
+                    delay = min(2 ** attempt, MAX_CRITIC_RETRY_WAIT_SECONDS)
+                logger.warning(
+                    "Groq Critic request returned HTTP 429; retrying attempt "
+                    "%s/%s after %.1f seconds.",
+                    attempt + 2,
+                    MAX_CRITIC_GROQ_RETRIES + 1,
+                    delay,
+                )
+                time.sleep(delay)
+
+    return RunnableLambda(invoke)
+
+
+def _critic_model_with_groq_retries(groq_errors):
+    model = _require_chat_model()
+    primary = getattr(model, "runnable", None)
+    fallbacks = getattr(model, "fallbacks", ())
+
+    if primary is not None and fallbacks:
+        retry_fallbacks = [
+            _groq_model_with_critic_retries(fallback, groq_errors)
+            if _is_groq_model(fallback)
+            else fallback
+            for fallback in fallbacks
+        ]
+        return primary.with_fallbacks(
+            retry_fallbacks,
+            exceptions_to_handle=getattr(
+                model, "exceptions_to_handle", (Exception,)
+            ),
+            exception_key=getattr(model, "exception_key", None),
+        )
+
+    if _is_groq_model(model):
+        return _groq_model_with_critic_retries(model, groq_errors)
+    return model
+
+
+def _invoke_critic_model(value, config=None):
+    groq_errors = []
+    model = _critic_model_with_groq_retries(groq_errors)
+    try:
+        return model.bind(max_tokens=MAX_CRITIC_OUTPUT_TOKENS).invoke(
+            value,
+            config=config,
+        )
+    except Exception:
+        if groq_errors:
+            raise groq_errors[-1] from None
+        raise
 
 
 def _exception_type_name(error):
@@ -429,21 +558,20 @@ writer_chain = writer_prompt | llm | StrOutputParser()
 #critic_chain 
 
 critic_prompt = ChatPromptTemplate.from_messages([
-    ("system", """You are a rigorous research critic. Evaluate the draft only against the
-topic and research material supplied below. Do not introduce outside facts or sources.
-Be specific, evidence-based, and constructive. Distinguish unsupported claims from claims
-that are supported by the material."""),
-    ("human", """Review the draft report using the topic, original search results, and scraped
-content below. Check factual consistency, unsupported claims, missing important information,
-clarity and structure, source usage, and possible hallucinations.
+    ("system", """You are a rigorous research critic. Use only the topic and compact source
+evidence provided; do not introduce outside facts or sources. Review the complete report for
+factual consistency, unsupported claims, important omissions, clarity, structure, source usage,
+and possible hallucinations. Do not treat an omitted excerpt as proof that a claim is unsupported.
+Be specific, evidence-based, and constructive."""),
+    ("human", """Review the report against the supplied research.
 
 Topic:
 {topic}
 
-Original Tavily Search Results (JSON):
+Compact Tavily Search Evidence (source title, URL, and excerpts):
 {research}
 
-Scraped Content:
+Relevant Scraped Excerpts:
 {scraped_content}
 
 Report:
@@ -473,7 +601,8 @@ Prioritized Revision Instructions:
 """),
 ])
 
-critic_chain = critic_prompt | llm | StrOutputParser()
+critic_llm = RunnableLambda(_invoke_critic_model)
+critic_chain = critic_prompt | critic_llm | StrOutputParser()
 
 revision_prompt = ChatPromptTemplate.from_messages([
     ("system", """    You are a careful research-report editor. Revise the draft using only the
