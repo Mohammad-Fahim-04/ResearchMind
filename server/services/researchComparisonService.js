@@ -20,6 +20,7 @@ function parseComparison(output) {
         'differences',
         'key_findings',
         'conflicting_information',
+        'conclusions',
     ]
     const text = output.trim()
     const fencedMatch = text.match(/```(?:json)?\s*([\s\S]*?)\s*```/i)
@@ -53,30 +54,42 @@ function parseComparison(output) {
 
 function compareReportsWithLlm(research) {
     const pythonCode = `
-import json, sys
-from agents import llm
+import sys
+from utils.comparison_runtime import configure_utf8_streams
+configure_utf8_streams()
+import json
+from utils.comparison_llm import invoke_comparison_llm
+from langchain_core.output_parsers import StrOutputParser
+from utils.report_context import compact_comparison_reports
 
-input_data = json.loads(sys.stdin.read())
+input_data = compact_comparison_reports(json.loads(sys.stdin.read()))
 prompt = f"""
 Compare the two research reports below using ONLY information explicitly contained in them.
 Do not add outside facts, assumptions, or invented details.
-Return ONLY one valid JSON object with exactly these four string keys and no
+Return ONLY one valid JSON object with exactly these five string keys and no
 Markdown, code fences, commentary, or additional keys:
 {{
     "similarities": "...",
     "differences": "...",
     "key_findings": "...",
-    "conflicting_information": "..."
+    "conflicting_information": "...",
+    "conclusions": "..."
 }}
 
-Research 1:
+Report 1 topic: {input_data['research1']['topic']}
+Report 1:
 {input_data['research1']['report']}
 
-Research 2:
+Report 2 topic: {input_data['research2']['topic']}
+Report 2:
 {input_data['research2']['report']}
+
+Keep each value to at most three concise, evidence-based sentences. If the reports do not
+establish a similarity, difference, finding, conflict, or conclusion, state that explicitly
+instead of inferring one.
 """
-response = llm.invoke(prompt)
-print(response.content)
+response = invoke_comparison_llm(prompt)
+print(StrOutputParser().invoke(response))
 `
 
     return new Promise((resolve, reject) => {
@@ -88,8 +101,8 @@ print(response.content)
         let output = ''
         let error = ''
 
-        python.stdout.on('data', chunk => { output += chunk.toString() })
-        python.stderr.on('data', chunk => { error += chunk.toString() })
+        python.stdout.on('data', chunk => { output += chunk.toString('utf8') })
+        python.stderr.on('data', chunk => { error += chunk.toString('utf8') })
         python.on('error', startError => {
             reject(new Error(`Could not start comparison model: ${startError.message}`))
         })
@@ -101,7 +114,6 @@ print(response.content)
 
             try {
                 const rawResponse = output.trim()
-                console.log("RAW COMPARISON RESPONSE:", rawResponse)
                 resolve(parseComparison(rawResponse))
             } catch (parseError) {
                 reject(new Error(`Invalid comparison response: ${parseError.message}`))

@@ -1,0 +1,676 @@
+import io
+import json
+import os
+import sys
+import types
+import unittest
+from typing import Any
+from unittest.mock import call, patch
+
+from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.runnables import Runnable
+
+import agents
+import pipeline
+from utils.report_context import compact_comparison_reports, compact_report
+from utils.comparison_llm import invoke_comparison_llm
+from utils.comparison_runtime import configure_utf8_streams
+from pipeline import _extract_search_results
+
+mock_retriever = types.ModuleType("utils.retriever")
+
+def _mock_close_retriever():
+    return None
+
+
+def _mock_retrieve_chunks(query, research_id, limit=5):
+    _ = (query, research_id, limit)
+    return []
+
+
+mock_retriever.close_client = _mock_close_retriever
+mock_retriever.retrieve_chunks = _mock_retrieve_chunks
+with patch.dict(sys.modules, {"utils.retriever": mock_retriever}):
+    import utils.rag as rag
+
+
+class MockProviderChatModel(BaseChatModel):
+    status_code: int | None = None
+    response_text: str = ""
+    error_message: str = ""
+    bound_tool_count: int = 0
+    tool_choice: Any = None
+
+    @property
+    def _llm_type(self):
+        return "mock-provider"
+
+    def bind_tools(self, tools, **kwargs) -> Runnable:
+        return self.model_copy(update={
+            "bound_tool_count": len(tools),
+            "tool_choice": kwargs.get("tool_choice"),
+        })
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        _ = (messages, stop, run_manager, kwargs)
+        if self.status_code is not None:
+            error = RuntimeError(f"HTTP {self.status_code} {self.error_message}")
+            error.status_code = self.status_code
+            raise error
+        return ChatResult(
+            generations=[
+                ChatGeneration(message=AIMessage(content=self.response_text))
+            ]
+        )
+
+
+class MockMistralChatModel(MockProviderChatModel):
+    pass
+
+
+class MockGroqChatModel(MockProviderChatModel):
+    pass
+
+
+class PipelineResilienceTests(unittest.TestCase):
+    def test_search_results_must_come_from_web_search_tool(self):
+        tool_message = ToolMessage(
+            content=json.dumps([{
+                "title": "Verified source",
+                "url": "https://example.com/research",
+                "content": "Search result content",
+            }]),
+            tool_call_id="search-1",
+            name="web_search",
+        )
+
+        results = _extract_search_results([
+            AIMessage(content='[{"title":"Invented","url":"https://fake.invalid"}]'),
+            tool_message,
+        ])
+
+        self.assertEqual(results[0]["url"], "https://example.com/research")
+
+    def test_search_results_reject_model_generated_sources(self):
+        with self.assertRaisesRegex(ValueError, "web_search tool"):
+            _extract_search_results([
+                AIMessage(content='[{"title":"Invented","url":"https://fake.invalid"}]')
+            ])
+
+    def test_search_results_reject_empty_tool_results(self):
+        with self.assertRaisesRegex(ValueError, "web_search tool"):
+            _extract_search_results([
+                ToolMessage(content="[]", tool_call_id="search-1", name="web_search")
+            ])
+
+    def test_mistral_billing_error_has_actionable_message(self):
+        error = RuntimeError("billing_no_api_budget_configured")
+        error.code = "billing_no_api_budget_configured"
+
+        message = agents.provider_error_message(error)
+
+        self.assertIn("HTTP 402", message)
+        self.assertIn("GROQ_API_KEY", message)
+
+    def test_unconfigured_provider_has_clear_message(self):
+        with patch.object(agents, "_chat_model", None):
+            with self.assertRaises(agents.LLMConfigurationError) as raised:
+                agents._require_chat_model()
+
+        self.assertIn("MISTRAL_API_KEY or GROQ_API_KEY", str(raised.exception))
+
+    def test_rate_limit_timeout_and_connection_errors_are_safe(self):
+        rate_limit = RuntimeError("rate limited")
+        rate_limit.status_code = 429
+
+        self.assertIn("HTTP 429", agents.provider_error_message(rate_limit))
+        self.assertIn("timed out", agents.provider_error_message(TimeoutError()))
+        self.assertIn(
+            "Could not connect",
+            agents.provider_error_message(ConnectionError()),
+        )
+
+    def test_groq_model_is_fallback_only_when_configured(self):
+        class FakeModel:
+            def __init__(self, label):
+                self.label = label
+
+            def with_listeners(self, **_):
+                return self
+
+            def with_fallbacks(self, models):
+                return ("fallback", [model.label for model in models])
+
+        mistral = FakeModel("mistral-model")
+        groq_module = types.ModuleType("langchain_groq")
+        groq_kwargs = {}
+
+        def fake_chat_groq(**kwargs):
+            groq_kwargs.update(kwargs)
+            return FakeModel("groq-model")
+
+        groq_module.ChatGroq = fake_chat_groq
+
+        with patch.dict(
+            "os.environ",
+            {"MISTRAL_API_KEY": "test-mistral", "GROQ_API_KEY": "test-groq"},
+        ), patch.object(agents, "ChatMistralAI", return_value=mistral), patch.dict(
+            sys.modules, {"langchain_groq": groq_module}
+        ):
+            model = agents._create_chat_model()
+
+        self.assertEqual(model, ("fallback", ["groq-model"]))
+        self.assertEqual(agents.GROQ_MODEL_ID, "openai/gpt-oss-120b")
+        self.assertEqual(groq_kwargs["model"], agents.GROQ_MODEL_ID)
+
+    def test_search_research_and_critic_share_the_configured_model(self):
+        def capture_model(model, tools):
+            self.assertTrue(tools)
+            return model
+
+        with patch.object(
+            agents,
+            "create_agent",
+            side_effect=capture_model,
+        ):
+            self.assertIs(agents.build_search_agent(), agents._chat_model)
+            self.assertIs(agents.build_reader_agent(), agents._chat_model)
+
+        self.assertIs(agents.writer_chain.steps[1], agents.llm)
+        self.assertIs(agents.critic_chain.steps[1], agents.llm)
+        self.assertIs(agents.revision_chain.steps[1], agents.llm)
+
+    def test_llm_runnable_forwards_provider_logging_config(self):
+        class FakeModel:
+            def invoke(self, value, config=None):
+                self.value = value
+                self.config = config
+                return "mock response"
+
+        model = FakeModel()
+        with patch.object(agents, "_chat_model", model):
+            response = agents.llm.invoke(
+                "mock prompt",
+                config={"tags": ["researchmind:research_chat"]},
+            )
+
+        self.assertEqual(response, "mock response")
+        self.assertEqual(model.value, "mock prompt")
+        self.assertEqual(model.config["tags"], ["researchmind:research_chat"])
+
+    def test_chat_uses_selected_research_chunks_without_repeating_full_report(self):
+        selected_chunk = "The selected report found a 24 percent increase."
+        full_report = f"# Selected report\n{selected_chunk}\n" + "Extra report text. " * 1000
+
+        class FakeChatChain:
+            def invoke(self, inputs, config=None):
+                self.inputs = inputs
+                self.config = config
+                return "Answer grounded in the selected report."
+
+        chat_chain = FakeChatChain()
+        with (
+            patch.object(rag, "build_rag_context", return_value=selected_chunk),
+            patch.object(rag, "chat_chain", chat_chain),
+            patch.object(rag, "close_client"),
+        ):
+            answer = rag.answer_with_rag(
+                "What changed?",
+                "selected-research-id",
+                "Selected topic",
+                full_report,
+            )
+
+        self.assertIn(selected_chunk, chat_chain.inputs["context"])
+        self.assertNotIn("Extra report text.", chat_chain.inputs["context"])
+        self.assertEqual(
+            chat_chain.config["tags"],
+            ["researchmind:research_chat"],
+        )
+        self.assertIn("selected report", answer)
+
+    def test_chat_falls_back_to_relevant_saved_report_when_retrieval_fails(self):
+        important_finding = "Key finding: the project reduced emissions by 24 percent."
+        long_report = (
+            "# Saved report\n## Introduction\n"
+            + "Background detail. " * 900
+            + "\n## Key Findings\n"
+            + important_finding
+            + "\n## Sources\nPrivate source appendix."
+        )
+
+        class FakeChatChain:
+            def invoke(self, inputs, config=None):
+                _ = config
+                self.inputs = inputs
+                return "Report-based answer."
+
+        chat_chain = FakeChatChain()
+        with (
+            patch.object(
+                rag,
+                "build_rag_context",
+                side_effect=RuntimeError("mock local vector store unavailable"),
+            ),
+            patch.object(rag, "chat_chain", chat_chain),
+            patch.object(rag, "close_client"),
+            self.assertLogs("utils.rag", level="ERROR") as captured,
+        ):
+            answer = rag.answer_with_rag(
+                "What was the emissions change?",
+                "selected-research-id",
+                "Emissions",
+                long_report,
+            )
+
+        context = chat_chain.inputs["context"]
+        self.assertIn(important_finding, context)
+        self.assertNotIn("Private source appendix", context)
+        self.assertLessEqual(len(context), 12050)
+        self.assertIn("mock local vector store unavailable", "\n".join(captured.output))
+        self.assertEqual(answer, "Report-based answer.")
+
+    def test_compact_report_prioritizes_findings_and_caps_comparison_context(self):
+        finding = "A key finding: output increased by 24 percent."
+        report = (
+            "# Report\n## Introduction\n"
+            + "Long background section. " * 800
+            + "\n## Key Findings\n"
+            + finding
+            + "\n## Sources\nSource appendix."
+        )
+
+        compacted = compact_report(report, max_chars=1500)
+
+        self.assertLessEqual(len(compacted), 1500)
+        self.assertIn(finding, compacted)
+        self.assertNotIn("Source appendix", compacted)
+
+    def test_comparison_context_caps_both_reports_and_keeps_findings_and_conclusions(self):
+        research = {
+            "research1": {
+                "topic": "First topic",
+                "report": (
+                    "# First report\n## Introduction\n"
+                    + "First background detail. " * 800
+                    + "\n## Key Findings\nFinding one remains supported.\n"
+                    + "## Conclusion\nThe first report recommends phased adoption."
+                ),
+            },
+            "research2": {
+                "topic": "Second topic",
+                "report": (
+                    "# Second report\n## Introduction\n"
+                    + "Second background detail. " * 800
+                    + "\n## Key Findings\nFinding two remains supported.\n"
+                    + "## Conclusion\nThe second report recommends immediate adoption."
+                ),
+            },
+        }
+
+        compacted = compact_comparison_reports(research)
+
+        for key in ("research1", "research2"):
+            self.assertLessEqual(len(compacted[key]["report"]), 2400)
+            self.assertIn("Key Findings", compacted[key]["report"])
+            self.assertIn("Conclusion", compacted[key]["report"])
+            self.assertNotIn("background detail", compacted[key]["report"])
+        self.assertIn("phased adoption", compacted["research1"]["report"])
+        self.assertIn("immediate adoption", compacted["research2"]["report"])
+
+    def test_comparison_retries_groq_429_without_retrying_mistral_402(self):
+        class HttpFailure(RuntimeError):
+            def __init__(self, status_code, retry_after=None):
+                super().__init__(f"HTTP {status_code}")
+                self.status_code = status_code
+                headers = {} if retry_after is None else {"Retry-After": retry_after}
+                self.response = types.SimpleNamespace(
+                    status_code=status_code,
+                    headers=headers,
+                )
+
+        class FakeMistralModel:
+            def __init__(self):
+                self.calls = 0
+
+            def invoke(self, prompt, **kwargs):
+                self.calls += 1
+                self.prompt = prompt
+                self.kwargs = kwargs
+                raise HttpFailure(402)
+
+        class FakeGroqModel:
+            def __init__(self):
+                self.calls = 0
+
+            def invoke(self, prompt, **kwargs):
+                self.calls += 1
+                self.prompt = prompt
+                self.kwargs = kwargs
+                if self.calls == 1:
+                    raise HttpFailure(429, "2")
+                if self.calls == 2:
+                    raise HttpFailure(429)
+                return AIMessage(content="comparison response")
+
+        mistral = FakeMistralModel()
+        groq = FakeGroqModel()
+        configured_model = types.SimpleNamespace(
+            runnable=mistral,
+            fallbacks=[groq],
+        )
+        with patch(
+            "utils.comparison_llm._require_chat_model",
+            return_value=configured_model,
+        ), patch("utils.comparison_llm.time.sleep") as sleep:
+            response = invoke_comparison_llm("comparison prompt")
+
+        self.assertEqual(response.content, "comparison response")
+        self.assertEqual(mistral.calls, 1)
+        self.assertEqual(groq.calls, 3)
+        self.assertEqual(sleep.call_args_list, [call(2.0), call(2)])
+        self.assertEqual(groq.kwargs["max_tokens"], 700)
+
+    def test_comparison_groq_429_retry_count_is_bounded(self):
+        class HttpFailure(RuntimeError):
+            status_code = 429
+
+        class FakeGroqModel:
+            def __init__(self):
+                self.calls = 0
+
+            def invoke(self, _prompt, **_kwargs):
+                _ = (_prompt, _kwargs)
+                self.calls += 1
+                raise HttpFailure("rate limited")
+
+        groq = FakeGroqModel()
+        with patch(
+            "utils.comparison_llm._require_chat_model",
+            return_value=groq,
+        ), patch("utils.comparison_llm.time.sleep") as sleep:
+            with self.assertRaises(HttpFailure):
+                invoke_comparison_llm("comparison prompt")
+
+        self.assertEqual(groq.calls, 3)
+        self.assertEqual(sleep.call_args_list, [call(1), call(2)])
+
+    def test_comparison_stdout_reconfigures_for_unicode_output(self):
+        stdin_bytes = io.BytesIO("Question: 3\u202f053 tokens".encode("utf-8"))
+        stdout_bytes = io.BytesIO()
+        stderr_bytes = io.BytesIO()
+        stdin = io.TextIOWrapper(stdin_bytes, encoding="cp1252")
+        stdout = io.TextIOWrapper(stdout_bytes, encoding="cp1252")
+        stderr = io.TextIOWrapper(stderr_bytes, encoding="cp1252")
+        expected = "Already used: 3\u202f053 tokens"
+
+        configure_utf8_streams(stdin, stdout, stderr)
+        stdout.write(expected)
+        stdout.flush()
+        stderr.write(expected)
+        stderr.flush()
+
+        self.assertEqual(stdin.read(), "Question: 3\u202f053 tokens")
+        self.assertEqual(stdout_bytes.getvalue().decode("utf-8"), expected)
+        self.assertEqual(stderr_bytes.getvalue().decode("utf-8"), expected)
+
+    def test_provider_logs_identify_both_failures_for_each_agent_stage(self):
+        mistral = MockMistralChatModel(
+            status_code=402,
+            error_message="mock_mistral_secret billing failure",
+        )
+        groq = MockGroqChatModel(
+            status_code=429,
+            error_message="mock_groq_secret rate limit",
+        )
+        groq_module = types.ModuleType("langchain_groq")
+        groq_module.ChatGroq = lambda **_: groq
+
+        with patch.dict(
+            "os.environ",
+            {
+                "MISTRAL_API_KEY": "mock_mistral_secret",
+                "GROQ_API_KEY": "mock_groq_secret",
+            },
+        ), patch.object(
+            agents, "ChatMistralAI", return_value=mistral
+        ), patch.dict(sys.modules, {"langchain_groq": groq_module}):
+            model = agents._create_chat_model()
+            with patch.object(agents, "_chat_model", model):
+                for stage in ("search_agent", "research_agent", "critic_agent"):
+                    with self.subTest(stage=stage):
+                        with self.assertLogs("agents", level="INFO") as captured:
+                            with self.assertRaises(RuntimeError) as raised:
+                                model.invoke(
+                                    "mock prompt",
+                                    config=agents.provider_logging_config(stage),
+                                )
+
+                        logs = "\n".join(captured.output)
+                        self.assertIn(f"stage={stage}", logs)
+                        self.assertIn("primary_provider=Mistral", logs)
+                        self.assertIn("groq_api_key_loaded=True", logs)
+                        self.assertIn("groq_fallback_initialized=True", logs)
+                        self.assertIn("mistral_http_402=True", logs)
+                        self.assertIn("provider_http_status_code=402", logs)
+                        self.assertIn("groq_fallback_attempted=True", logs)
+                        self.assertIn("provider_http_status_code=429", logs)
+                        self.assertIn("groq_http_status_code=429", logs)
+                        self.assertIn("error_type=RuntimeError", logs)
+                        self.assertIn("[REDACTED] rate limit", logs)
+                        self.assertNotIn("mock_mistral_secret", logs)
+                        self.assertNotIn("mock_groq_secret", logs)
+                        self.assertEqual(raised.exception.status_code, 402)
+
+    def test_search_agent_falls_back_to_groq_success(self):
+        mistral = MockMistralChatModel(
+            status_code=402,
+            error_message="mock_mistral_secret billing failure",
+        )
+        groq = MockGroqChatModel(response_text="Groq mock success")
+        groq_module = types.ModuleType("langchain_groq")
+        groq_module.ChatGroq = lambda **_: groq
+
+        with patch.dict(
+            os.environ,
+            {
+                "MISTRAL_API_KEY": "mock_mistral_secret",
+                "GROQ_API_KEY": "mock_groq_secret",
+            },
+        ), patch.object(
+            agents, "ChatMistralAI", return_value=mistral
+        ), patch.dict(sys.modules, {"langchain_groq": groq_module}):
+            fallback_model = agents._create_chat_model()
+            with patch.object(agents, "_chat_model", fallback_model):
+                search_agent = agents.build_search_agent()
+                with self.assertLogs("agents", level="INFO") as captured:
+                    result = search_agent.invoke(
+                        {"messages": [("user", "mock topic")]},
+                        config=agents.provider_logging_config("search_agent"),
+                    )
+
+        logs = "\n".join(captured.output)
+        self.assertIn("provider=Mistral mistral_http_402=True", logs)
+        self.assertIn("provider=Groq groq_fallback_attempted=True", logs)
+        self.assertIn("llm_provider_succeeded", logs)
+        self.assertIn("Groq mock success", result["messages"][-1].content)
+        self.assertNotIn("mock_mistral_secret", logs)
+        self.assertNotIn("mock_groq_secret", logs)
+
+    def test_search_agent_logs_groq_error_after_mistral_402(self):
+        mistral = MockMistralChatModel(
+            status_code=402,
+            error_message="mock_mistral_secret billing failure",
+        )
+        groq = MockGroqChatModel(
+            status_code=429,
+            error_message="mock_groq_secret rate limit",
+        )
+        groq_module = types.ModuleType("langchain_groq")
+        groq_module.ChatGroq = lambda **_: groq
+
+        with patch.dict(
+            os.environ,
+            {
+                "MISTRAL_API_KEY": "mock_mistral_secret",
+                "GROQ_API_KEY": "mock_groq_secret",
+            },
+        ), patch.object(
+            agents, "ChatMistralAI", return_value=mistral
+        ), patch.dict(sys.modules, {"langchain_groq": groq_module}):
+            fallback_model = agents._create_chat_model()
+            with patch.object(agents, "_chat_model", fallback_model):
+                search_agent = agents.build_search_agent()
+                with self.assertLogs("agents", level="INFO") as captured:
+                    with self.assertRaises(RuntimeError) as raised:
+                        search_agent.invoke(
+                            {"messages": [("user", "mock topic")]},
+                            config=agents.provider_logging_config("search_agent"),
+                        )
+
+        logs = "\n".join(captured.output)
+        self.assertIn("provider=Mistral mistral_http_402=True", logs)
+        self.assertIn("provider=Groq groq_fallback_attempted=True", logs)
+        self.assertIn("provider_http_status_code=429", logs)
+        self.assertIn("[REDACTED] rate limit", logs)
+        self.assertNotIn("mock_mistral_secret", logs)
+        self.assertNotIn("mock_groq_secret", logs)
+        self.assertEqual(raised.exception.status_code, 402)
+
+    def test_final_writer_context_is_compact_and_preserves_findings_and_corrections(self):
+        key_fact = (
+            "The renewable energy project reduced grid emissions by 37 percent."
+        )
+        search_results = [
+            {
+                "title": f"Verified source {index}",
+                "url": f"https://example.com/source-{index}",
+                "content": f"Unrelated search filler {index}. " * 300,
+            }
+            for index in range(5)
+        ]
+        scraped_content = (
+            "General background with no actionable detail. " * 30
+            + f"{key_fact} The reported reduction was measured over three years."
+        )
+        feedback = (
+            "Score: 7/10\n"
+            "Factual Consistency:\n- Keep the measured reduction accurate.\n"
+            "Prioritized Revision Instructions:\n"
+            f"- Preserve and clearly explain this correction: {key_fact}\n"
+            + "- Repeated low-priority feedback. " * 300
+        )
+        report = (
+            "# Draft\n## Key Findings\n"
+            f"{key_fact}\n## Sources\n1. A source list that is appended later.\n"
+        )
+
+        revision_input = pipeline._build_final_revision_input(
+            "renewable energy deployment",
+            search_results,
+            scraped_content,
+            report,
+            feedback,
+        )
+
+        self.assertIn(key_fact, revision_input["report"])
+        self.assertNotIn("## Sources", revision_input["report"])
+        self.assertIn(key_fact, revision_input["research_evidence"])
+        self.assertIn(key_fact, revision_input["feedback"])
+        self.assertNotIn("Unrelated search filler", revision_input["research_evidence"])
+        self.assertNotIn(scraped_content, revision_input["research_evidence"])
+        self.assertLessEqual(len(revision_input["feedback"]), 2400)
+        self.assertLess(len(revision_input["research_evidence"]), 5000)
+
+    def test_pipeline_completes_each_stage_with_tool_results(self):
+        search_message = ToolMessage(
+            content=json.dumps([{
+                "title": "Verified source",
+                "url": "https://example.com/research",
+                "content": "Search result content",
+            }]),
+            tool_call_id="search-1",
+            name="web_search",
+        )
+        reader_message = ToolMessage(
+            content="Scraped research content",
+            tool_call_id="scrape-1",
+            name="scrape_url",
+        )
+
+        class FakeAgent:
+            def __init__(self, message):
+                self.message = message
+                self.config = None
+
+            def invoke(self, _, config=None):
+                self.config = config
+                return {"messages": [self.message]}
+
+        class FakeChain:
+            def __init__(self, text):
+                self.text = text
+                self.config = None
+                self.inputs = None
+
+            def invoke(self, inputs, config=None):
+                self.config = config
+                self.inputs = inputs
+                return self.text
+
+        search_agent = FakeAgent(search_message)
+        research_agent = FakeAgent(reader_message)
+        writer = FakeChain("# Draft")
+        critic = FakeChain("Score: 8/10")
+        revision = FakeChain("# Final report")
+        with (
+            patch.object(pipeline, "build_search_agent", return_value=search_agent),
+            patch.object(pipeline, "build_reader_agent", return_value=research_agent),
+            patch.object(pipeline, "writer_chain", writer),
+            patch.object(pipeline, "critic_chain", critic),
+            patch.object(pipeline, "revision_chain", revision),
+            patch.object(pipeline, "chunk_text", return_value=["report chunk"]),
+            patch.object(pipeline, "create_embeddings", return_value=[[0.0] * 384]),
+            patch.object(pipeline, "store_embeddings", return_value=1),
+            patch.object(pipeline, "close_client") as close_client,
+        ):
+            result = pipeline.run_research_pipeline("research topic", "research-id")
+
+        self.assertEqual(result["statuses"]["search"], "DONE")
+        self.assertEqual(result["statuses"]["reader"], "DONE")
+        self.assertEqual(result["statuses"]["critic"], "DONE")
+        self.assertEqual(result["statuses"]["writer"], "DONE")
+        self.assertEqual(result["scraped_content"], "Scraped research content")
+        self.assertIn("https://example.com/research", result["report"])
+        self.assertEqual(search_agent.config["tags"], ["researchmind:search_agent"])
+        self.assertEqual(research_agent.config["tags"], ["researchmind:research_agent"])
+        self.assertEqual(writer.config["tags"], ["researchmind:report_writer"])
+        self.assertEqual(critic.config["tags"], ["researchmind:critic_agent"])
+        self.assertEqual(revision.config["tags"], ["researchmind:final_report_writer"])
+        self.assertIn("Scraped research content", revision.inputs["research_evidence"])
+        self.assertNotIn("scraped_content", revision.inputs)
+        close_client.assert_called_once()
+
+    def test_pipeline_converts_billing_errors_and_still_closes_qdrant(self):
+        error = RuntimeError("billing_no_api_budget_configured")
+        error.code = "billing_no_api_budget_configured"
+
+        class FailingAgent:
+            def invoke(self, _, **_kwargs):
+                self.config = _kwargs.get("config")
+                raise error
+
+        with (
+            patch.object(pipeline, "build_search_agent", return_value=FailingAgent()),
+            patch.object(pipeline, "close_client") as close_client,
+            self.assertRaisesRegex(RuntimeError, "Activate a Mistral subscription"),
+        ):
+            pipeline.run_research_pipeline("research topic", "research-id")
+
+        close_client.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()
