@@ -7,6 +7,7 @@ import unittest
 from typing import Any
 from unittest.mock import call, patch
 
+import httpx
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -44,6 +45,7 @@ class MockProviderChatModel(BaseChatModel):
     bound_tool_count: int = 0
     tool_choice: Any = None
     invocation_log: Any = None
+    exception: Any = None
 
     @property
     def _llm_type(self):
@@ -59,6 +61,8 @@ class MockProviderChatModel(BaseChatModel):
         _ = (messages, stop, run_manager, kwargs)
         if self.invocation_log is not None:
             self.invocation_log.append(self.bound_tool_count)
+        if self.exception is not None:
+            raise self.exception
         if self.status_code is not None:
             error = RuntimeError(f"HTTP {self.status_code} {self.error_message}")
             error.status_code = self.status_code
@@ -503,12 +507,13 @@ class PipelineResilienceTests(unittest.TestCase):
         self.assertNotIn("mock_mistral_secret", logs)
         self.assertNotIn("mock_groq_secret", logs)
 
-    def test_search_agent_falls_back_on_mistral_401_for_tool_calls(self):
+    def _assert_search_agent_falls_back_for_tool_calls(
+        self, mistral_error, expected_status
+    ):
         mistral_invocations = []
         groq_invocations = []
         mistral = MockMistralChatModel(
-            status_code=401,
-            error_message="mock_mistral_secret authentication failed",
+            exception=mistral_error,
             invocation_log=mistral_invocations,
         )
 
@@ -563,8 +568,10 @@ class PipelineResilienceTests(unittest.TestCase):
 
         logs = "\n".join(captured.output)
         self.assertIn("provider=Mistral", logs)
-        self.assertIn("provider_http_status_code=401", logs)
+        self.assertIn(f"provider_http_status_code={expected_status}", logs)
         self.assertIn("provider=Groq groq_fallback_attempted=True", logs)
+        if expected_status == 402:
+            self.assertIn("mistral_http_402=True", logs)
         self.assertEqual(mistral_invocations, [1, 1])
         self.assertEqual(groq_invocations, [1, 1])
         self.assertEqual(
@@ -573,6 +580,26 @@ class PipelineResilienceTests(unittest.TestCase):
         )
         self.assertNotIn("mock_mistral_secret", logs)
         self.assertNotIn("mock_groq_secret", logs)
+
+    def test_search_agent_falls_back_on_mistral_401_for_tool_calls(self):
+        error = RuntimeError("mock_mistral_secret authentication failed")
+        error.status_code = 401
+
+        self._assert_search_agent_falls_back_for_tool_calls(error, 401)
+
+    def test_search_agent_falls_back_on_mistral_http_402_for_tool_calls(self):
+        request = httpx.Request(
+            "POST",
+            "https://api.mistral.ai/v1/chat/completions",
+        )
+        response = httpx.Response(402, request=request)
+        error = httpx.HTTPStatusError(
+            "billing_no_api_budget_configured",
+            request=request,
+            response=response,
+        )
+
+        self._assert_search_agent_falls_back_for_tool_calls(error, 402)
 
     def test_search_agent_logs_groq_error_after_mistral_402(self):
         mistral = MockMistralChatModel(
