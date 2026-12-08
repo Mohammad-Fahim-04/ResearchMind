@@ -9,6 +9,10 @@ COLLECTION_NAME = "researchmind"
 VECTOR_SIZE = 384
 
 
+def close_client():
+    client.close()
+
+
 def create_collection():
     if client.collection_exists(COLLECTION_NAME):
         return
