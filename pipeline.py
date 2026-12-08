@@ -8,6 +8,7 @@ logging.basicConfig(
     format="%(levelname)s %(name)s: %(message)s",
 )
 logging.getLogger("agents").setLevel(logging.INFO)
+logger = logging.getLogger(__name__)
 
 from agents import (
     build_reader_agent,
@@ -97,18 +98,56 @@ def _append_verified_sources(report, sources):
     return f"{report}\n\n{source_section}"
 
 
-def _response_text(response):
+def _response_text(response, stage=None):
     content = getattr(response, "content", response)
 
     if isinstance(content, str):
         text = content
+    elif isinstance(content, dict):
+        value = content.get("text", content.get("output_text"))
+        text = value if isinstance(value, str) else None
     elif isinstance(content, list):
         text_parts = [
-            part.get("text") if isinstance(part, dict) else getattr(part, "text", None)
+            part
+            if isinstance(part, str)
+            else part.get("text")
+            if isinstance(part, dict)
+            else getattr(part, "text", None)
             for part in content
         ]
         text = "".join(part for part in text_parts if isinstance(part, str))
     else:
+        value = getattr(content, "text", None)
+        text = value if isinstance(value, str) else None
+
+    if not isinstance(text, str) or not text.strip():
+        for field in ("text", "output_text"):
+            value = getattr(response, field, None)
+            if isinstance(value, str) and value.strip():
+                text = value
+                break
+
+    if not isinstance(text, str) or not text.strip():
+        additional_kwargs = getattr(response, "additional_kwargs", None)
+        if isinstance(additional_kwargs, dict):
+            for field in ("text", "output_text"):
+                value = additional_kwargs.get(field)
+                if isinstance(value, str) and value.strip():
+                    text = value
+                    break
+
+    empty_response = not isinstance(text, str) or not text.strip()
+    if stage is not None:
+        logger.info(
+            "llm_response_diagnostic stage=%s response_type=%s "
+            "content_type=%s empty_response=%s",
+            stage,
+            type(response).__name__,
+            type(content).__name__,
+            empty_response,
+        )
+
+    if text is None:
         raise TypeError(
             f"Expected a text response or message with text content, got {type(content).__name__}."
         )
@@ -336,7 +375,7 @@ def _run_research_pipeline(topic: str, research_id: str | None = None) -> dict:
 
     _log_status("step 4 - critic is reviewing the report")
 
-    state["feedback"] = _response_text(critic_chain.invoke(
+    critic_response = critic_chain.invoke(
         _build_critic_input(
             topic,
             state["search_results"],
@@ -344,7 +383,11 @@ def _run_research_pipeline(topic: str, research_id: str | None = None) -> dict:
             draft_report,
         ),
         config=provider_logging_config("critic_agent"),
-    ))
+    )
+    state["feedback"] = _response_text(
+        critic_response,
+        stage="critic_agent",
+    )
     state["statuses"]["critic"] = "DONE"
 
     _log_status("step 4 complete - critic feedback received")

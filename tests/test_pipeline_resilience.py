@@ -349,6 +349,170 @@ class PipelineResilienceTests(unittest.TestCase):
         self.assertLess(len(critic_input["scraped_content"]), len(scraped_content))
         self.assertNotIn("Repeated source appendix content", critic_input["report"])
 
+    def test_response_text_logs_and_rejects_empty_critic_message(self):
+        response = AIMessage(content="")
+
+        with self.assertLogs("pipeline", level="INFO") as captured:
+            with self.assertRaisesRegex(ValueError, "empty text response"):
+                pipeline._response_text(response, stage="critic_agent")
+
+        logs = "\n".join(captured.output)
+        self.assertIn("response_type=AIMessage", logs)
+        self.assertIn("content_type=str", logs)
+        self.assertIn("empty_response=True", logs)
+
+    def test_response_text_extracts_structured_critic_content_block(self):
+        responses = [
+            (
+                AIMessage(content=[{
+                    "type": "output_text",
+                    "text": "Score: 8/10\nPrioritize the supported findings.",
+                }]),
+                "Score: 8/10\nPrioritize the supported findings.",
+                "content_type=list",
+            ),
+            (
+                AIMessage(
+                    content="",
+                    additional_kwargs={"output_text": "Feedback from output field."},
+                ),
+                "Feedback from output field.",
+                "content_type=str",
+            ),
+        ]
+        for response, expected, content_type in responses:
+            with self.subTest(content_type=content_type):
+                with self.assertLogs("pipeline", level="INFO") as captured:
+                    text = pipeline._response_text(response, stage="critic_agent")
+
+                self.assertEqual(text, expected)
+                self.assertIn("response_type=AIMessage", captured.output[0])
+                self.assertIn(content_type, captured.output[0])
+                self.assertIn("empty_response=False", captured.output[0])
+
+    def test_critic_retries_empty_groq_response_with_compact_prompt(self):
+        mistral_invocations = []
+
+        class SequencedGroqChatModel(MockGroqChatModel):
+            outcomes: Any = None
+            prompt_lengths: Any = None
+
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                _ = (stop, run_manager, kwargs)
+                self.prompt_lengths.append(
+                    sum(
+                        len(message.content)
+                        for message in messages
+                        if isinstance(message.content, str)
+                    )
+                )
+                return ChatResult(
+                    generations=[
+                        ChatGeneration(message=self.outcomes.pop(0))
+                    ]
+                )
+
+        groq = SequencedGroqChatModel(
+            outcomes=[
+                AIMessage(content=""),
+                AIMessage(content=[{
+                    "type": "output_text",
+                    "text": "Score: 8/10\nCorrect the unsupported claim.",
+                }]),
+            ],
+            prompt_lengths=[],
+        )
+        mistral = MockMistralChatModel(
+            status_code=402,
+            error_message="billing unavailable",
+            invocation_log=mistral_invocations,
+        )
+        groq_module = types.ModuleType("langchain_groq")
+        groq_module.ChatGroq = lambda **_: groq
+        report = (
+            "# Research Report\n## Introduction\n"
+            + "Background detail that can be compacted. " * 180
+            + "\n## Key Findings\nThe observed effect was 31 percent.\n"
+            "## Conclusion\nThe evidence supports phased implementation."
+        )
+
+        with patch.dict(
+            os.environ,
+            {"MISTRAL_API_KEY": "mock-mistral", "GROQ_API_KEY": "mock-groq"},
+        ), patch.object(
+            agents, "ChatMistralAI", return_value=mistral
+        ), patch.dict(
+            sys.modules, {"langchain_groq": groq_module}
+        ), patch("agents.time.sleep") as sleep:
+            configured_model = agents._create_chat_model()
+            with patch.object(agents, "_chat_model", configured_model):
+                with self.assertLogs("agents", level="INFO") as captured:
+                    response = agents.critic_chain.invoke(
+                        {
+                            "topic": "coastal adaptation",
+                            "research": "Verified coastal barrier study.",
+                            "scraped_content": "Flood exposure declined by 31 percent.",
+                            "report": report,
+                        },
+                        config=agents.provider_logging_config("critic_agent"),
+                    )
+
+        feedback = pipeline._response_text(response, stage="critic_agent")
+        expected_retry_input = agents._compact_critic_retry_input(
+            agents.critic_prompt.invoke({
+                "topic": "coastal adaptation",
+                "research": "Verified coastal barrier study.",
+                "scraped_content": "Flood exposure declined by 31 percent.",
+                "report": report,
+            })
+        )
+        logs = "\n".join(captured.output)
+        self.assertIn("Score: 8/10", feedback)
+        self.assertIn("response_type=AIMessage content_type=str empty_response=True", logs)
+        self.assertIn("retrying once with a compact prompt", logs)
+        self.assertEqual(mistral_invocations, [0])
+        self.assertEqual(len(groq.prompt_lengths), 2)
+        self.assertLess(groq.prompt_lengths[1], groq.prompt_lengths[0])
+        self.assertEqual(
+            groq.prompt_lengths[1],
+            sum(
+                len(message.content)
+                for message in expected_retry_input
+                if isinstance(message.content, str)
+            ),
+        )
+        sleep.assert_not_called()
+
+    def test_critic_empty_groq_response_retry_is_bounded(self):
+        class EmptyGroqChatModel(MockGroqChatModel):
+            call_count: int = 0
+
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                _ = (messages, stop, run_manager, kwargs)
+                self.call_count += 1
+                return ChatResult(
+                    generations=[ChatGeneration(message=AIMessage(content=""))]
+                )
+
+        groq = EmptyGroqChatModel()
+        groq_module = types.ModuleType("langchain_groq")
+        groq_module.ChatGroq = lambda **_: groq
+        with patch.dict(os.environ, {"GROQ_API_KEY": "mock-groq"}), patch.dict(
+            sys.modules, {"langchain_groq": groq_module}
+        ):
+            configured_model = agents._create_chat_model()
+            with patch.object(agents, "_chat_model", configured_model):
+                response = agents.critic_chain.invoke({
+                    "topic": "coastal adaptation",
+                    "research": "Verified coastal barrier study.",
+                    "scraped_content": "Flood exposure declined by 31 percent.",
+                    "report": "## Key Findings\nA verified finding.",
+                })
+
+        self.assertEqual(groq.call_count, 2)
+        with self.assertRaisesRegex(ValueError, "empty text response"):
+            pipeline._response_text(response, stage="critic_agent")
+
     def test_critic_retries_groq_429_using_suggested_wait_and_succeeds(self):
         mistral_invocations = []
         retry_error = RuntimeError(
@@ -394,14 +558,16 @@ class PipelineResilienceTests(unittest.TestCase):
         ), patch("agents.time.sleep") as sleep:
             configured_model = agents._create_chat_model()
             with patch.object(agents, "_chat_model", configured_model):
-                feedback = agents.critic_chain.invoke(
-                    {
-                        "topic": "coastal adaptation",
-                        "research": "A verified coastal barrier study.",
-                        "scraped_content": "Flood exposure declined by 31 percent.",
-                        "report": "# Findings\nFlood exposure declined by 31 percent.",
-                    },
-                    config=agents.provider_logging_config("critic_agent"),
+                feedback = pipeline._response_text(
+                    agents.critic_chain.invoke(
+                        {
+                            "topic": "coastal adaptation",
+                            "research": "A verified coastal barrier study.",
+                            "scraped_content": "Flood exposure declined by 31 percent.",
+                            "report": "# Findings\nFlood exposure declined by 31 percent.",
+                        },
+                        config=agents.provider_logging_config("critic_agent"),
+                    )
                 )
 
         self.assertEqual(feedback, "Critic feedback complete.")

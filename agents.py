@@ -7,12 +7,14 @@ from email.utils import parsedate_to_datetime
 
 from langchain.agents import create_agent
 from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_mistralai import ChatMistralAI
 from langchain_core.runnables import RunnableLambda
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 from tools import web_search, scrape_url
 from dotenv import load_dotenv
+from utils.report_context import compact_report
 
 load_dotenv()
 
@@ -22,6 +24,10 @@ GROQ_MODEL_ID = "openai/gpt-oss-120b"
 MAX_CRITIC_OUTPUT_TOKENS = 600
 MAX_CRITIC_GROQ_RETRIES = 2
 MAX_CRITIC_RETRY_WAIT_SECONDS = 60
+MAX_CRITIC_EMPTY_RESPONSE_RETRIES = 1
+CRITIC_RETRY_REPORT_MAX_CHARS = 3600
+CRITIC_RETRY_EVIDENCE_MAX_CHARS = 1400
+CRITIC_RETRY_SCRAPED_MAX_CHARS = 900
 
 
 class LLMConfigurationError(RuntimeError):
@@ -111,16 +117,165 @@ def _is_groq_model(model):
     return "groq" in identity
 
 
+def _critic_response_text(response):
+    content = getattr(response, "content", response)
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, dict):
+        value = content.get("text", content.get("output_text"))
+        text = value if isinstance(value, str) else ""
+    elif isinstance(content, list):
+        text_parts = []
+        for block in content:
+            if isinstance(block, str):
+                value = block
+            elif isinstance(block, dict):
+                value = block.get("text")
+            else:
+                value = getattr(block, "text", None)
+            if isinstance(value, str):
+                text_parts.append(value)
+        text = "".join(text_parts)
+    else:
+        value = getattr(content, "text", None)
+        text = value if isinstance(value, str) else ""
+
+    if text.strip():
+        return text.strip()
+
+    for field in ("text", "output_text"):
+        value = getattr(response, field, None)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+
+    additional_kwargs = getattr(response, "additional_kwargs", None)
+    if isinstance(additional_kwargs, dict):
+        for field in ("text", "output_text"):
+            value = additional_kwargs.get(field)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return ""
+
+
+def _critic_response_is_empty(response):
+    return not _critic_response_text(response)
+
+
+def _critic_response_diagnostic(response):
+    content = getattr(response, "content", response)
+    return (
+        type(response).__name__,
+        type(content).__name__,
+        _critic_response_is_empty(response),
+    )
+
+
+def _critic_section(prompt, heading, next_heading):
+    start = prompt.find(heading)
+    if start < 0:
+        return ""
+    start += len(heading)
+    end = prompt.find(next_heading, start)
+    return prompt[start:end if end >= 0 else None].strip()
+
+
+def _limit_critic_text(value, limit):
+    text = " ".join(str(value).split())
+    if len(text) <= limit:
+        return text
+    if limit <= 3:
+        return text[:limit]
+    head_length = (limit - 3) // 2
+    return f"{text[:head_length]}...{text[-(limit - head_length - 3):]}"
+
+
+def _compact_critic_retry_input(value):
+    messages = value.to_messages() if hasattr(value, "to_messages") else value
+    messages = list(messages) if isinstance(messages, (list, tuple)) else []
+    human_message = next(
+        (
+            message
+            for message in reversed(messages)
+            if getattr(message, "type", None) == "human"
+        ),
+        None,
+    )
+    human_content = getattr(human_message, "content", "")
+    prompt = _critic_response_text(human_content)
+
+    evidence_heading = "Compact Tavily Search Evidence (source title, URL, and excerpts):"
+    scraped_heading = "Relevant Scraped Excerpts:"
+    report_heading = "Report:"
+    feedback_heading = "Return useful, concise feedback in this exact structure:"
+    topic = _critic_section(prompt, "Topic:", f"\n\n{evidence_heading}")
+    evidence = _critic_section(
+        prompt,
+        evidence_heading,
+        f"\n\n{scraped_heading}",
+    )
+    scraped = _critic_section(
+        prompt,
+        scraped_heading,
+        f"\n\n{report_heading}",
+    )
+    report = _critic_section(
+        prompt,
+        report_heading,
+        f"\n\n{feedback_heading}",
+    )
+
+    if not topic and not report:
+        prompt = "\n\n".join(
+            _critic_response_text(getattr(message, "content", ""))
+            for message in messages
+        )
+        return [
+            SystemMessage(
+                content=(
+                    "Review the report only against the supplied evidence. "
+                    "Give concise, constructive feedback on accuracy, omissions, "
+                    "clarity, and source use without adding facts."
+                )
+            ),
+            HumanMessage(content=_limit_critic_text(prompt, 4500)),
+        ]
+
+    compact_prompt = (
+        f"Topic:\n{_limit_critic_text(topic, 300)}\n\n"
+        f"Verified source evidence:\n"
+        f"{_limit_critic_text(evidence, CRITIC_RETRY_EVIDENCE_MAX_CHARS)}\n\n"
+        f"Relevant scraped evidence:\n"
+        f"{_limit_critic_text(scraped, CRITIC_RETRY_SCRAPED_MAX_CHARS)}\n\n"
+        f"Report:\n"
+        f"{compact_report(report, max_chars=CRITIC_RETRY_REPORT_MAX_CHARS)}\n\n"
+        "Return concise feedback with a score, factual consistency, unsupported "
+        "claims, omissions, clarity/source usage, and prioritized revision "
+        "instructions."
+    )
+    return [
+        SystemMessage(
+            content=(
+                "Review only against the supplied evidence. Be concise, "
+                "evidence-based, and constructive; do not add outside facts."
+            )
+        ),
+        HumanMessage(content=compact_prompt),
+    ]
+
+
 def _groq_model_with_critic_retries(model, groq_errors):
     def invoke(value, config=None, **kwargs):
-        for attempt in range(MAX_CRITIC_GROQ_RETRIES + 1):
+        current_value = value
+        rate_limit_retries = 0
+        empty_response_retries = 0
+        while True:
             try:
-                return model.invoke(value, config=config, **kwargs)
+                response = model.invoke(current_value, config=config, **kwargs)
             except Exception as error:
                 groq_errors.append(error)
                 if (
                     _http_status_code(error) != 429
-                    or attempt >= MAX_CRITIC_GROQ_RETRIES
+                    or rate_limit_retries >= MAX_CRITIC_GROQ_RETRIES
                 ):
                     raise
 
@@ -132,15 +287,42 @@ def _groq_model_with_critic_retries(model, groq_errors):
                     )
                     raise
                 if delay is None:
-                    delay = min(2 ** attempt, MAX_CRITIC_RETRY_WAIT_SECONDS)
+                    delay = min(
+                        2 ** rate_limit_retries,
+                        MAX_CRITIC_RETRY_WAIT_SECONDS,
+                    )
                 logger.warning(
                     "Groq Critic request returned HTTP 429; retrying attempt "
                     "%s/%s after %.1f seconds.",
-                    attempt + 2,
+                    rate_limit_retries + 2,
                     MAX_CRITIC_GROQ_RETRIES + 1,
                     delay,
                 )
                 time.sleep(delay)
+                rate_limit_retries += 1
+                continue
+
+            response_type, content_type, empty_response = (
+                _critic_response_diagnostic(response)
+            )
+            logger.info(
+                "critic_model_response provider=Groq response_type=%s "
+                "content_type=%s empty_response=%s",
+                response_type,
+                content_type,
+                empty_response,
+            )
+            if not empty_response or (
+                empty_response_retries >= MAX_CRITIC_EMPTY_RESPONSE_RETRIES
+            ):
+                return response
+
+            logger.warning(
+                "Groq Critic returned an empty text response; retrying once "
+                "with a compact prompt."
+            )
+            current_value = _compact_critic_retry_input(value)
+            empty_response_retries += 1
 
     return RunnableLambda(invoke)
 
@@ -602,7 +784,7 @@ Prioritized Revision Instructions:
 ])
 
 critic_llm = RunnableLambda(_invoke_critic_model)
-critic_chain = critic_prompt | critic_llm | StrOutputParser()
+critic_chain = critic_prompt | critic_llm
 
 revision_prompt = ChatPromptTemplate.from_messages([
     ("system", """    You are a careful research-report editor. Revise the draft using only the
