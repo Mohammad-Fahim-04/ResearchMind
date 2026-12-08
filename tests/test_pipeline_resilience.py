@@ -11,6 +11,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import Runnable
+from langchain_core.tools import tool
 
 import agents
 import pipeline
@@ -42,6 +43,7 @@ class MockProviderChatModel(BaseChatModel):
     error_message: str = ""
     bound_tool_count: int = 0
     tool_choice: Any = None
+    invocation_log: Any = None
 
     @property
     def _llm_type(self):
@@ -55,6 +57,8 @@ class MockProviderChatModel(BaseChatModel):
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
         _ = (messages, stop, run_manager, kwargs)
+        if self.invocation_log is not None:
+            self.invocation_log.append(self.bound_tool_count)
         if self.status_code is not None:
             error = RuntimeError(f"HTTP {self.status_code} {self.error_message}")
             error.status_code = self.status_code
@@ -496,6 +500,77 @@ class PipelineResilienceTests(unittest.TestCase):
         self.assertIn("provider=Groq groq_fallback_attempted=True", logs)
         self.assertIn("llm_provider_succeeded", logs)
         self.assertIn("Groq mock success", result["messages"][-1].content)
+        self.assertNotIn("mock_mistral_secret", logs)
+        self.assertNotIn("mock_groq_secret", logs)
+
+    def test_search_agent_falls_back_on_mistral_401_for_tool_calls(self):
+        mistral_invocations = []
+        groq_invocations = []
+        mistral = MockMistralChatModel(
+            status_code=401,
+            error_message="mock_mistral_secret authentication failed",
+            invocation_log=mistral_invocations,
+        )
+
+        class ToolCallingGroqChatModel(MockGroqChatModel):
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                _ = (stop, run_manager, kwargs)
+                groq_invocations.append(self.bound_tool_count)
+                if any(isinstance(message, ToolMessage) for message in messages):
+                    response = AIMessage(content="Groq completed the search.")
+                else:
+                    response = AIMessage(
+                        content="",
+                        tool_calls=[{
+                            "name": "mock_web_search",
+                            "args": {"query": "mock topic"},
+                            "id": "groq-search-1",
+                            "type": "tool_call",
+                        }],
+                    )
+                return ChatResult(
+                    generations=[ChatGeneration(message=response)]
+                )
+
+        groq = ToolCallingGroqChatModel()
+        groq_module = types.ModuleType("langchain_groq")
+        groq_module.ChatGroq = lambda **_: groq
+
+        @tool
+        def mock_web_search(query: str) -> str:
+            """Return mock search results for the supplied query."""
+            return f"Mock results for {query}"
+
+        with patch.dict(
+            os.environ,
+            {
+                "MISTRAL_API_KEY": "mock_mistral_secret",
+                "GROQ_API_KEY": "mock_groq_secret",
+            },
+        ), patch.object(
+            agents, "ChatMistralAI", return_value=mistral
+        ), patch.object(
+            agents, "web_search", mock_web_search
+        ), patch.dict(sys.modules, {"langchain_groq": groq_module}):
+            fallback_model = agents._create_chat_model()
+            with patch.object(agents, "_chat_model", fallback_model):
+                search_agent = agents.build_search_agent()
+                with self.assertLogs("agents", level="INFO") as captured:
+                    result = search_agent.invoke(
+                        {"messages": [("user", "mock topic")]},
+                        config=agents.provider_logging_config("search_agent"),
+                    )
+
+        logs = "\n".join(captured.output)
+        self.assertIn("provider=Mistral", logs)
+        self.assertIn("provider_http_status_code=401", logs)
+        self.assertIn("provider=Groq groq_fallback_attempted=True", logs)
+        self.assertEqual(mistral_invocations, [1, 1])
+        self.assertEqual(groq_invocations, [1, 1])
+        self.assertEqual(
+            result["messages"][-1].content,
+            "Groq completed the search.",
+        )
         self.assertNotIn("mock_mistral_secret", logs)
         self.assertNotIn("mock_groq_secret", logs)
 
