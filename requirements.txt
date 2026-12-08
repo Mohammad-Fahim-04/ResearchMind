@@ -45,6 +45,7 @@ langchain==1.4.2
 langchain-classic==1.0.8
 langchain-community==0.4.2
 langchain-core==1.6.3
+langchain-groq==1.0.0
 langchain-mistralai==1.1.6
 langchain-protocol==0.0.19
 langchain-text-splitters==1.1.2
