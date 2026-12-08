@@ -1,5 +1,11 @@
+import os
+import logging
+import re
+
 from langchain.agents import create_agent
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_mistralai import ChatMistralAI
+from langchain_core.runnables import RunnableLambda
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 from tools import web_search, scrape_url
@@ -7,23 +13,374 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# model setup
-llm = ChatMistralAI(
-    model="ministral-14b-latest",
-    temperature=0
-)
+logger = logging.getLogger(__name__)
+
+GROQ_MODEL_ID = "openai/gpt-oss-120b"
+
+
+class LLMConfigurationError(RuntimeError):
+    """Raised when no supported language-model provider is configured."""
+
+
+def _http_status_code(error):
+    if isinstance(error, str):
+        match = re.search(
+            r"\b(?:HTTP(?:\s+status)?|status(?:_code)?|Error code|response)"
+            r"\s*[:= ]\s*(\d{3})\b",
+            error,
+            re.IGNORECASE,
+        )
+        return int(match.group(1)) if match else None
+
+    pending = [error]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+
+        status = getattr(current, "status_code", None)
+        if status is None:
+            status = getattr(getattr(current, "response", None), "status_code", None)
+        if status is not None:
+            return status
+
+        for nested in (
+            getattr(current, "__cause__", None),
+            getattr(current, "__context__", None),
+        ):
+            if isinstance(nested, BaseException):
+                pending.append(nested)
+    return None
+
+
+def _exception_type_name(error):
+    if isinstance(error, BaseException):
+        return type(error).__name__
+    match = re.match(r"([A-Za-z_][\w.]*)\(", str(error))
+    return match.group(1).rsplit(".", 1)[-1] if match else type(error).__name__
+
+
+def _sanitized_error(error):
+    message = str(error)
+    for name in ("MISTRAL_API_KEY", "GROQ_API_KEY", "TAVILY_API_KEY"):
+        secret = os.getenv(name)
+        if secret:
+            message = message.replace(secret, "[REDACTED]")
+    message = re.sub(
+        r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;]+",
+        r"\1[REDACTED]",
+        message,
+    )
+    return re.sub(r"\bgsk_[A-Za-z0-9_-]+\b", "[REDACTED]", message)
+
+
+def _provider_from_serialized(serialized):
+    identity = ".".join(str(part) for part in serialized.get("id", ())).lower()
+    if "mistral" in identity:
+        return "Mistral"
+    if "groq" in identity:
+        return "Groq"
+    return None
+
+
+class ProviderDiagnosticCallback(BaseCallbackHandler):
+    def __init__(self, stage, primary_provider, groq_key_loaded, fallback_initialized):
+        self.stage = stage
+        self.primary_provider = primary_provider
+        self.groq_key_loaded = groq_key_loaded
+        self.fallback_initialized = fallback_initialized
+        self.provider_by_run = {}
+
+    def _fallback_attempted(self, provider):
+        return (
+            provider == "Groq"
+            and self.primary_provider == "Mistral"
+            and self.fallback_initialized
+        )
+
+    def on_chat_model_start(
+        self,
+        serialized,
+        messages,
+        *,
+        run_id,
+        parent_run_id=None,
+        tags=None,
+        metadata=None,
+        **kwargs,
+    ):
+        _ = (messages, parent_run_id, tags, metadata, kwargs)
+        provider = _provider_from_serialized(serialized)
+        if provider is None:
+            return
+
+        self.provider_by_run[run_id] = provider
+        logger.info(
+            "llm_invocation stage=%s primary_provider=%s groq_api_key_loaded=%s "
+            "groq_fallback_initialized=%s provider=%s groq_fallback_attempted=%s",
+            self.stage,
+            self.primary_provider,
+            self.groq_key_loaded,
+            self.fallback_initialized,
+            provider,
+            self._fallback_attempted(provider),
+        )
+        if self._fallback_attempted(provider):
+            logger.info(
+                "groq_fallback_attempt stage=%s primary_provider=%s "
+                "fallback_provider=Groq",
+                self.stage,
+                self.primary_provider,
+            )
+
+    def on_llm_end(self, response, *, run_id, parent_run_id=None, **kwargs):
+        _ = (response, parent_run_id, kwargs)
+        provider = self.provider_by_run.pop(run_id, None)
+        if provider is None:
+            return
+        logger.info(
+            "llm_provider_succeeded stage=%s primary_provider=%s provider=%s "
+            "groq_fallback_attempted=%s",
+            self.stage,
+            self.primary_provider,
+            provider,
+            self._fallback_attempted(provider),
+        )
+        if self._fallback_attempted(provider):
+            logger.info(
+                "groq_fallback_succeeded stage=%s fallback_provider=Groq status=success",
+                self.stage,
+            )
+
+    def on_llm_error(self, error, *, run_id, parent_run_id=None, **kwargs):
+        _ = (parent_run_id, kwargs)
+        provider = self.provider_by_run.pop(run_id, None)
+        if provider is None:
+            return
+
+        status = _http_status_code(error)
+        logger.error(
+            "llm_provider_failed stage=%s primary_provider=%s groq_api_key_loaded=%s "
+            "groq_fallback_initialized=%s provider=%s mistral_http_402=%s "
+            "groq_fallback_attempted=%s provider_http_status_code=%s "
+            "groq_http_status_code=%s error_type=%s sanitized_error=%r",
+            self.stage,
+            self.primary_provider,
+            self.groq_key_loaded,
+            self.fallback_initialized,
+            provider,
+            provider == "Mistral" and status == 402,
+            self._fallback_attempted(provider),
+            status,
+            status if provider == "Groq" else None,
+            _exception_type_name(error),
+            _sanitized_error(error),
+        )
+        if self._fallback_attempted(provider):
+            logger.error(
+                "groq_fallback_failed stage=%s fallback_provider=Groq "
+                "http_status_code=%s error_type=%s sanitized_error=%r",
+                self.stage,
+                status,
+                _exception_type_name(error),
+                _sanitized_error(error),
+            )
+
+
+def provider_logging_config(stage):
+    mistral_key_loaded = bool(os.getenv("MISTRAL_API_KEY"))
+    groq_key_loaded = bool(os.getenv("GROQ_API_KEY"))
+    primary_provider = "Mistral" if mistral_key_loaded else "Groq" if groq_key_loaded else "None"
+    fallback_initialized = bool(getattr(_chat_model, "fallbacks", ()))
+    callback = ProviderDiagnosticCallback(
+        stage,
+        primary_provider,
+        groq_key_loaded,
+        fallback_initialized,
+    )
+    return {
+        "tags": [f"researchmind:{stage}"],
+        "callbacks": [callback],
+    }
+
+
+def _create_chat_model():
+    mistral_key = os.getenv("MISTRAL_API_KEY")
+    groq_key = os.getenv("GROQ_API_KEY")
+    mistral_key_loaded = bool(mistral_key)
+    groq_key_loaded = bool(groq_key)
+
+    groq_model = None
+    if groq_key:
+        try:
+            from langchain_groq import ChatGroq
+        except ImportError:
+            raise RuntimeError(
+                "GROQ_API_KEY is configured, but the langchain-groq dependency is missing."
+            ) from None
+        try:
+            groq_model = ChatGroq(
+                model=GROQ_MODEL_ID,
+                temperature=0,
+                api_key=groq_key,
+            )
+        except Exception as error:
+            selection = (
+                "Mistral primary; Groq fallback initialization failed"
+                if mistral_key_loaded
+                else "Groq primary initialization failed"
+            )
+            logger.error(
+                "llm_startup_configuration mistral_api_key_loaded=%s "
+                "groq_api_key_loaded=%s groq_fallback_model_initialized=False "
+                "search_agent_provider_configuration=%r error_type=%s "
+                "sanitized_error=%r",
+                mistral_key_loaded,
+                groq_key_loaded,
+                selection,
+                _exception_type_name(error),
+                _sanitized_error(error),
+            )
+            raise
+
+    if mistral_key:
+        mistral_model = ChatMistralAI(
+            model="ministral-14b-latest",
+            temperature=0,
+            api_key=mistral_key,
+        )
+        if groq_model is not None:
+            logger.info(
+                "llm_startup_configuration mistral_api_key_loaded=%s "
+                "groq_api_key_loaded=%s groq_fallback_model_initialized=True "
+                "search_agent_provider_configuration=%r",
+                mistral_key_loaded,
+                groq_key_loaded,
+                "Mistral primary; Groq fallback",
+            )
+            return mistral_model.with_fallbacks([groq_model])
+        logger.info(
+            "llm_startup_configuration mistral_api_key_loaded=%s "
+            "groq_api_key_loaded=%s groq_fallback_model_initialized=False "
+            "search_agent_provider_configuration=%r",
+            mistral_key_loaded,
+            groq_key_loaded,
+            "Mistral primary; no Groq fallback",
+        )
+        return mistral_model
+
+    logger.info(
+        "llm_startup_configuration mistral_api_key_loaded=%s "
+        "groq_api_key_loaded=%s groq_fallback_model_initialized=False "
+        "search_agent_provider_configuration=%r",
+        mistral_key_loaded,
+        groq_key_loaded,
+        "Groq primary" if groq_model is not None else "unconfigured",
+    )
+    return groq_model
+
+
+_chat_model = _create_chat_model()
+
+
+def _require_chat_model():
+    if _chat_model is None:
+        raise LLMConfigurationError(
+            "No LLM API key is configured. Set MISTRAL_API_KEY or GROQ_API_KEY in .env."
+        )
+    return _chat_model
+
+
+def _invoke_chat_model(value, config=None):
+    return _require_chat_model().invoke(value, config=config)
+
+
+llm = RunnableLambda(_invoke_chat_model)
+
+
+def provider_error_message(error):
+    """Convert provider failures to safe, actionable messages."""
+    pending = [error]
+    seen = set()
+
+    while pending:
+        current = pending.pop(0)
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+
+        if isinstance(current, LLMConfigurationError):
+            return str(current)
+
+        status = getattr(current, "status_code", None)
+        if status is None:
+            status = getattr(getattr(current, "response", None), "status_code", None)
+
+        module = type(current).__module__.lower()
+        error_code = str(getattr(current, "code", "")).lower()
+        is_mistral_error = "mistral" in module
+        if "billing_no_api_budget_configured" in error_code or (
+            status == 402 and is_mistral_error
+        ):
+            return (
+                "Mistral API billing is unavailable (HTTP 402). Activate a Mistral "
+                "subscription or API budget, or configure GROQ_API_KEY for fallback."
+            )
+        if status == 402:
+            return (
+                "An external provider requires an active subscription or API budget "
+                "(HTTP 402). Check that provider's billing settings."
+            )
+        if status == 429:
+            return (
+                "A provider rate limit was reached (HTTP 429). Please retry "
+                "later or configure a working fallback provider."
+            )
+
+        error_type = type(current).__name__.lower()
+        if isinstance(current, TimeoutError) or "timeout" in error_type:
+            return "An external provider request timed out. Please try again."
+        if isinstance(current, ConnectionError) or "connection" in error_type:
+            return "Could not connect to an external provider. Check your network and try again."
+
+        if any(provider in module for provider in ("mistral", "groq", "tavily")):
+            if status is not None:
+                return (
+                    f"The external provider request failed (HTTP {status}). "
+                    "Check provider configuration and availability."
+                )
+            return "The external provider request failed. Check provider configuration and availability."
+
+        for nested in (
+            getattr(current, "__cause__", None),
+            getattr(current, "__context__", None),
+        ):
+            if isinstance(nested, BaseException):
+                pending.append(nested)
+
+        for attribute in ("exceptions", "__exceptions__"):
+            nested_errors = getattr(current, attribute, ())
+            if isinstance(nested_errors, (list, tuple)):
+                pending.extend(
+                    nested for nested in nested_errors
+                    if isinstance(nested, BaseException)
+                )
+
+    return None
 
 # 1st agent
 def build_search_agent():
     return create_agent(
-        model=llm,
+        model=_require_chat_model(),
         tools=[web_search]
     )
 
 #2nd agent
 def build_reader_agent():
     return create_agent(
-        model=llm,
+        model=_require_chat_model(),
         tools=[scrape_url]
     )
 
@@ -119,24 +476,21 @@ Prioritized Revision Instructions:
 critic_chain = critic_prompt | llm | StrOutputParser()
 
 revision_prompt = ChatPromptTemplate.from_messages([
-    ("system", """You are a careful research-report editor. Revise the draft using only the
-topic and research material provided. Treat the critic feedback as editorial guidance, not as
-evidence: never add a fact unless it is supported by the supplied search results or scraped
-content. Remove or qualify unsupported claims, address supported omissions, improve clarity
-and structure, and preserve accurate details. Do not invent facts, statistics, citations,
-source names, or URLs. Return only the complete revised report as clean Markdown. Do not include
-critic feedback, editing notes, internal instructions, or a Sources section; verified sources
-will be appended separately."""),
+    ("system", """    You are a careful research-report editor. Revise the draft using only the
+    draft and compact supporting evidence provided. Treat critic feedback as editorial guidance,
+    not as evidence. Keep supported findings and citations already in the draft; do not add facts
+    unless they are supported by the evidence excerpts. Remove or qualify unsupported claims,
+    address supported omissions, improve clarity and structure, and preserve accurate details.
+    Do not invent facts, statistics, citations, source names, or URLs. Return only the complete
+    revised report as clean Markdown. Do not include critic feedback, editing notes, internal
+    instructions, or a Sources section; verified sources will be appended separately."""),
     ("human", """Revise the draft research report.
 
 Topic:
 {topic}
 
-Original Tavily Search Results (JSON):
-{research}
-
-Scraped Content:
-{scraped_content}
+    Compact Supporting Evidence:
+    {research_evidence}
 
 Draft Report:
 {report}

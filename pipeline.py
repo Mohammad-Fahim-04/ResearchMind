@@ -1,5 +1,13 @@
 import json
+import logging
+import re
 import sys
+
+logging.basicConfig(
+    level=logging.WARNING,
+    format="%(levelname)s %(name)s: %(message)s",
+)
+logging.getLogger("agents").setLevel(logging.INFO)
 
 from agents import (
     build_reader_agent,
@@ -7,10 +15,16 @@ from agents import (
     writer_chain,
     critic_chain,
     revision_chain,
+    provider_error_message,
+    provider_logging_config,
 )
 from utils.chunker import chunk_text
 from utils.embeddings import create_embeddings
-from utils.vector_store import store_embeddings
+from utils.vector_store import close_client, store_embeddings
+
+_REVISION_FEEDBACK_MAX_CHARS = 2400
+_REVISION_SCRAPED_EVIDENCE_MAX_CHARS = 1800
+_REVISION_SEARCH_SNIPPET_MAX_CHARS = 240
 
 
 def _log_status(message):
@@ -33,23 +47,31 @@ def _parse_json_content(content):
 
 
 def _extract_search_results(messages):
-    for message in reversed(messages):
+    for message in messages:
+        if getattr(message, "name", None) != "web_search":
+            continue
+
         parsed = _parse_json_content(getattr(message, "content", ""))
-        if isinstance(parsed, list) and all(isinstance(item, dict) for item in parsed):
-            results = []
-            seen_urls = set()
-            for item in parsed:
-                url = item.get("url")
-                if url and url not in seen_urls:
-                    seen_urls.add(url)
-                    results.append({
-                        "title": item.get("title", "Untitled source"),
-                        "url": url,
-                        "content": item.get("content", ""),
-                    })
-            if results:
-                return results
-    raise ValueError("The search agent did not return structured Tavily results.")
+        if not isinstance(parsed, list) or not all(
+            isinstance(item, dict) for item in parsed
+        ):
+            continue
+
+        results = []
+        seen_urls = set()
+        for item in parsed:
+            url = item.get("url")
+            if url and url not in seen_urls:
+                seen_urls.add(url)
+                results.append({
+                    "title": item.get("title", "Untitled source"),
+                    "url": url,
+                    "content": item.get("content", ""),
+                })
+        if results:
+            return results
+
+    raise ValueError("The search agent did not return results from the web_search tool.")
 
 
 def _extract_tool_text(messages):
@@ -93,7 +115,137 @@ def _response_text(response):
     return text
 
 
-def run_research_pipeline(topic: str, research_id: str | None = None) -> dict:
+def _truncate_context_text(value, limit):
+    text = " ".join(str(value).split())
+    if len(text) <= limit:
+        return text
+    prefix = text[:limit - 3]
+    truncated = prefix.rsplit(" ", 1)[0] or prefix
+    return f"{truncated}..."
+
+
+def _compact_critic_feedback(feedback):
+    feedback = re.sub(r"\n\s*\n+", "\n", str(feedback).strip())
+    if len(feedback) <= _REVISION_FEEDBACK_MAX_CHARS:
+        return feedback
+
+    section_names = (
+        "Factual Consistency",
+        "Unsupported Claims or Hallucinations",
+        "Missing Important Information",
+        "Clarity and Structure",
+        "Source Usage",
+        "Prioritized Revision Instructions",
+    )
+    sections = {}
+    current_section = "General Feedback"
+    for line in feedback.splitlines():
+        heading = line.strip().rstrip(":")
+        if heading in section_names:
+            current_section = heading
+            sections.setdefault(current_section, [])
+        else:
+            sections.setdefault(current_section, []).append(line.strip())
+
+    ordered_names = ("Prioritized Revision Instructions",) + tuple(
+        name for name in section_names if name != "Prioritized Revision Instructions"
+    ) + ("General Feedback",)
+    compacted = []
+    for name in ordered_names:
+        body = " ".join(part for part in sections.get(name, []) if part)
+        if not body:
+            continue
+        limit = 650 if name == "Prioritized Revision Instructions" else 220
+        compacted.append(f"{name}: {_truncate_context_text(body, limit)}")
+    return _truncate_context_text(
+        "\n".join(compacted), _REVISION_FEEDBACK_MAX_CHARS
+    )
+
+
+def _revision_query_terms(topic, feedback):
+    stop_words = {
+        "about", "after", "also", "and", "are", "but", "for", "from",
+        "has", "have", "into", "its", "more", "not", "our", "that",
+        "the", "their", "there", "these", "this", "was", "were", "with",
+    }
+    query_terms = {
+        term.lower()
+        for term in re.findall(r"[A-Za-z0-9%]+", f"{topic} {feedback}")
+        if len(term) > 2 and term.lower() not in stop_words
+    }
+    return query_terms
+
+
+def _rank_relevant_sentences(topic, feedback, content):
+    text = " ".join(str(content).split())
+    sentences = [
+        sentence.strip()
+        for sentence in re.split(r"(?<=[.!?])\s+", text)
+        if sentence.strip()
+    ]
+    query_terms = _revision_query_terms(topic, feedback)
+    ranked = []
+    for index, sentence in enumerate(sentences):
+        terms = {term.lower() for term in re.findall(r"[A-Za-z0-9%]+", sentence)}
+        overlap = len(query_terms.intersection(terms))
+        if not overlap:
+            continue
+        numeric_bonus = int(bool(re.search(r"\d", sentence)))
+        ranked.append((overlap * 2 + numeric_bonus, -index, sentence))
+    ranked.sort(reverse=True)
+    return ranked
+
+
+def _relevant_scraped_evidence(topic, feedback, scraped_content):
+    ranked = _rank_relevant_sentences(topic, feedback, scraped_content)
+    excerpts = []
+    total_chars = 0
+    for _, _, sentence in ranked:
+        excerpt = _truncate_context_text(sentence, 360)
+        separator_chars = 1 if excerpts else 0
+        if total_chars + separator_chars + len(excerpt) > _REVISION_SCRAPED_EVIDENCE_MAX_CHARS:
+            continue
+        excerpts.append(excerpt)
+        total_chars += separator_chars + len(excerpt)
+        if len(excerpts) == 6:
+            break
+    return "\n".join(excerpts)
+
+
+def _build_final_revision_input(topic, search_results, scraped_content, report, feedback):
+    compact_feedback = _compact_critic_feedback(feedback)
+    evidence_lines = []
+    for index, source in enumerate(search_results[:5], start=1):
+        snippets = _rank_relevant_sentences(
+            topic, compact_feedback, source.get("content", "")
+        )
+        if not snippets:
+            continue
+        title = _truncate_context_text(source.get("title", "Untitled source"), 160)
+        snippet = _truncate_context_text(
+            snippets[0][2], _REVISION_SEARCH_SNIPPET_MAX_CHARS
+        )
+        if snippet:
+            evidence_lines.append(f"Search result {index} - {title}: {snippet}")
+
+    scraped_evidence = _relevant_scraped_evidence(
+        topic, compact_feedback, scraped_content
+    )
+    if scraped_evidence:
+        evidence_lines.append(f"Relevant scraped excerpts:\n{scraped_evidence}")
+
+    compact_report = str(report).split("## Sources", 1)[0].strip()
+    compact_report = re.sub(r"[ \t]+", " ", compact_report)
+    compact_report = re.sub(r"\n{3,}", "\n\n", compact_report)
+    return {
+        "topic": topic,
+        "research_evidence": "\n\n".join(evidence_lines),
+        "report": compact_report,
+        "feedback": compact_feedback,
+    }
+
+
+def _run_research_pipeline(topic: str, research_id: str | None = None) -> dict:
 
     state = {"topic": topic, "statuses": {"search": "RUNNING"}}
 
@@ -103,7 +255,7 @@ def run_research_pipeline(topic: str, research_id: str | None = None) -> dict:
     search_agent = build_search_agent()
     search_result = search_agent.invoke({
         "messages" : [("user", f"Use the web_search tool for this topic: {topic}. Return the exact JSON array from the tool, with each item's title, url, and content. Do not summarize it or invent sources.")]
-    })
+    }, config=provider_logging_config("search_agent"))
     state["search_results"] = _extract_search_results(search_result["messages"])
     state["statuses"]["search"] = "DONE"
     state["statuses"]["reader"] = "RUNNING"
@@ -120,7 +272,7 @@ def run_research_pipeline(topic: str, research_id: str | None = None) -> dict:
             f"pick the most relevant URL and scrape it for deeper content.\n\n"
             f"Search Results:\n{json.dumps(state['search_results'], indent=2)}"
         )]
-    })
+    }, config=provider_logging_config("research_agent"))
 
     state["scraped_content"] = _extract_tool_text(reader_result["messages"])
     state["statuses"]["reader"] = "DONE"
@@ -136,7 +288,7 @@ def run_research_pipeline(topic: str, research_id: str | None = None) -> dict:
         "topic" : topic,
         "research" : json.dumps(state["search_results"], indent=2),
         "scraped_content": state["scraped_content"],
-    }))
+    }, config=provider_logging_config("report_writer")))
     state["statuses"]["writer"] = "DONE"
     state["statuses"]["critic"] = "RUNNING"
 
@@ -151,7 +303,7 @@ def run_research_pipeline(topic: str, research_id: str | None = None) -> dict:
         "research": json.dumps(state["search_results"], indent=2),
         "scraped_content": state["scraped_content"],
         "report": draft_report,
-    }))
+    }, config=provider_logging_config("critic_agent")))
     state["statuses"]["critic"] = "DONE"
 
     _log_status("step 4 complete - critic feedback received")
@@ -159,13 +311,16 @@ def run_research_pipeline(topic: str, research_id: str | None = None) -> dict:
     state["statuses"]["writer"] = "RUNNING"
     _log_status("step 5 - writer is revising the report")
 
-    revised_report = _response_text(revision_chain.invoke({
-        "topic": topic,
-        "research": json.dumps(state["search_results"], indent=2),
-        "scraped_content": state["scraped_content"],
-        "report": draft_report,
-        "feedback": state["feedback"],
-    }))
+    revised_report = _response_text(revision_chain.invoke(
+        _build_final_revision_input(
+            topic,
+            state["search_results"],
+            state["scraped_content"],
+            draft_report,
+            state["feedback"],
+        ),
+        config=provider_logging_config("final_report_writer"),
+    ))
     state["report"] = _append_verified_sources(
         revised_report, state["search_results"]
     )
@@ -180,6 +335,18 @@ def run_research_pipeline(topic: str, research_id: str | None = None) -> dict:
     _log_status(f"DIAGNOSTIC store_embeddings result: {stored_vectors}")
 
     return state
+
+
+def run_research_pipeline(topic: str, research_id: str | None = None) -> dict:
+    try:
+        return _run_research_pipeline(topic, research_id)
+    except Exception as error:
+        safe_message = provider_error_message(error)
+        if safe_message:
+            raise RuntimeError(safe_message) from None
+        raise
+    finally:
+        close_client()
 
 
 

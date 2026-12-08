@@ -167,11 +167,22 @@ class PipelineResilienceTests(unittest.TestCase):
         ), patch.object(agents, "ChatMistralAI", return_value=mistral), patch.dict(
             sys.modules, {"langchain_groq": groq_module}
         ):
-            model = agents._create_chat_model()
+            with self.assertLogs("agents", level="INFO") as captured:
+                model = agents._create_chat_model()
 
         self.assertEqual(model, ("fallback", ["groq-model"]))
         self.assertEqual(agents.GROQ_MODEL_ID, "openai/gpt-oss-120b")
         self.assertEqual(groq_kwargs["model"], agents.GROQ_MODEL_ID)
+        startup_logs = "\n".join(captured.output)
+        self.assertIn("mistral_api_key_loaded=True", startup_logs)
+        self.assertIn("groq_api_key_loaded=True", startup_logs)
+        self.assertIn("groq_fallback_model_initialized=True", startup_logs)
+        self.assertIn(
+            "search_agent_provider_configuration='Mistral primary; Groq fallback'",
+            startup_logs,
+        )
+        self.assertNotIn("test-mistral", startup_logs)
+        self.assertNotIn("test-groq", startup_logs)
 
     def test_search_research_and_critic_share_the_configured_model(self):
         def capture_model(model, tools):
@@ -464,8 +475,17 @@ class PipelineResilienceTests(unittest.TestCase):
                         self.assertIn("mistral_http_402=True", logs)
                         self.assertIn("provider_http_status_code=402", logs)
                         self.assertIn("groq_fallback_attempted=True", logs)
+                        self.assertIn(
+                            f"groq_fallback_attempt stage={stage}",
+                            logs,
+                        )
                         self.assertIn("provider_http_status_code=429", logs)
                         self.assertIn("groq_http_status_code=429", logs)
+                        self.assertIn(
+                            f"groq_fallback_failed stage={stage} "
+                            "fallback_provider=Groq http_status_code=429",
+                            logs,
+                        )
                         self.assertIn("error_type=RuntimeError", logs)
                         self.assertIn("[REDACTED] rate limit", logs)
                         self.assertNotIn("mock_mistral_secret", logs)
@@ -502,6 +522,8 @@ class PipelineResilienceTests(unittest.TestCase):
         logs = "\n".join(captured.output)
         self.assertIn("provider=Mistral mistral_http_402=True", logs)
         self.assertIn("provider=Groq groq_fallback_attempted=True", logs)
+        self.assertIn("groq_fallback_attempt stage=search_agent", logs)
+        self.assertIn("groq_fallback_succeeded stage=search_agent", logs)
         self.assertIn("llm_provider_succeeded", logs)
         self.assertIn("Groq mock success", result["messages"][-1].content)
         self.assertNotIn("mock_mistral_secret", logs)
@@ -636,6 +658,11 @@ class PipelineResilienceTests(unittest.TestCase):
         self.assertIn("provider=Mistral mistral_http_402=True", logs)
         self.assertIn("provider=Groq groq_fallback_attempted=True", logs)
         self.assertIn("provider_http_status_code=429", logs)
+        self.assertIn(
+            "groq_fallback_failed stage=search_agent "
+            "fallback_provider=Groq http_status_code=429",
+            logs,
+        )
         self.assertIn("[REDACTED] rate limit", logs)
         self.assertNotIn("mock_mistral_secret", logs)
         self.assertNotIn("mock_groq_secret", logs)
